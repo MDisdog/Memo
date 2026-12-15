@@ -4,6 +4,16 @@
 
 Memo is a native macOS planner built with SwiftUI and AppKit to keep tasks, exams, and study sessions in one calm place — while bringing what matters most directly onto your desktop.
 
+## Download & Install
+
+1. Download the latest `Memo-macos-arm64.zip` from **[GitHub Releases](https://github.com/MDisdog/Memo/releases/latest)**.
+2. Unzip it and move `Memo.app` into `~/Applications/` (or `/Applications/`).
+3. Because releases are ad-hoc signed rather than Apple-notarized, if macOS Gatekeeper warns on first launch after a browser download, clear quarantine once in Terminal:
+   ```sh
+   xattr -cr ~/Applications/Memo.app
+   ```
+   *(Updates installed via Memo's built-in updater clear quarantine automatically.)*
+
 ## Highlights
 
 ### Desktop Bubbles *(Apple Liquid Glass)*
@@ -22,16 +32,6 @@ Memo is a native macOS planner built with SwiftUI and AppKit to keep tasks, exam
 - **Focused Views:** *Today* (overdue, due today, and undated with one-click *Plan today*), *This Week* (daily grouping with exam & study summaries), *Projects*, *Tasks*, *Exams*, *Study*, and *All Entries*.
 - **Exam & Review Tracking:** Next-exam countdowns, built-in (*Summative, Formative, Homework, Project*) and custom colored tags, and linked review sessions tracking planned vs. actual study minutes.
 - **Structured & Safe:** Repeating schedules (daily to yearly), attached sub-tasks, macOS local deadline notifications (delivered even after Memo quits), instant Undo (`⌘Z`), 30-snapshot automatic version history, and local JSON import/export.
-
-## Download & Install
-
-1. Download the latest `Memo-macos-arm64.zip` from [GitHub Releases](https://github.com/MDisdog/Memo/releases/latest).
-2. Unzip it and move `Memo.app` into `~/Applications/` (or `/Applications/`).
-3. Because releases are ad-hoc signed rather than Apple-notarized, if macOS Gatekeeper warns on first launch after a browser download, clear quarantine once in Terminal:
-   ```sh
-   xattr -cr ~/Applications/Memo.app
-   ```
-   *(Updates installed via Memo's built-in updater clear quarantine automatically.)*
 
 ## Auto-Updating ("Check for Updates…")
 
