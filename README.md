@@ -1,6 +1,6 @@
 # Memo for Mac
 
-A personal macOS planner for tasks, exams, and study sessions, featuring **Desktop Bubbles** (physics-enabled translucent glass bubbles) and **Desktop Stickies** pinned directly on your desktop.
+A personal macOS planner for tasks, exams, and study sessions, featuring **Desktop Bubbles** and **Desktop Stickies** pinned directly on your desktop.
 
 ## Download & Install
 
