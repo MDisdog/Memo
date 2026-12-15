@@ -1,0 +1,11 @@
+.DS_Store
+**/.DS_Store
+Memo.app/
+*.app/
+dist/
+.build/
+output/
+Gemini_Generated_Image_*.jpeg
+HANDOVER.md
+HANDOVER_ANTIGRAVITY.md
+DESKTOP_BUBBLES_SPEC.md

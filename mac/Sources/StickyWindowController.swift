@@ -1,0 +1,883 @@
+import AppKit
+import Combine
+import QuartzCore
+import SwiftUI
+
+// MARK: - Borderless Floating / Desktop Sticky Panel
+
+final class StickyNotePanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+
+    /// Allow shadow-inset padding to straddle `visibleFrame` edges cleanly.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
+}
+
+// MARK: - Desktop Stickies Window Controller
+
+@MainActor
+final class StickyDesktopController: NSObject, ObservableObject {
+    private let store: PlannerStore
+    private let settingsStore: BubbleSettingsStore
+    private let stickyStateStore: StickyStateStore
+
+    private var panels: [String: StickyNotePanel] = [:]
+    private var viewModels: [String: StickyNoteViewModel] = [:]
+    private var cardFrames: [String: CGRect] = [:]
+
+    private var activeDragID: String?
+    private var dragStartFrame: CGRect = .zero
+    private var dragBounds: CGRect = .zero
+    private var dragOtherFrames: [CGRect] = []
+    private var dragSnapEnabled: Bool = true
+    private var dragIsCollapsed: Bool = false
+
+    private var activeResizeID: String?
+    private var resizeStartFrame: CGRect = .zero
+    private var resizeBounds: CGRect = .zero
+
+    private var cancellables: Set<AnyCancellable> = []
+    private var isRunning = false
+
+    var openMainWindowHandler: (() -> Void)?
+    var pendingFocusEntryID: String?
+    var pendingOpenSettings: Bool = false
+
+    init(
+        store: PlannerStore,
+        settingsStore: BubbleSettingsStore,
+        stickyStateStore: StickyStateStore
+    ) {
+        self.store = store
+        self.settingsStore = settingsStore
+        self.stickyStateStore = stickyStateStore
+        super.init()
+    }
+
+    // MARK: Lifecycle
+
+    func start() {
+        guard !isRunning else { return }
+        isRunning = true
+
+        store.$entries
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.reconcileStickies()
+            }
+            .store(in: &cancellables)
+
+        settingsStore.$settings
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.reconcileStickies()
+            }
+            .store(in: &cancellables)
+
+        stickyStateStore.$states
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.reconcileStickies()
+            }
+            .store(in: &cancellables)
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScreenParametersChanged),
+            name: NSApplication.didChangeScreenParametersNotification,
+            object: nil
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleArrangeRequested),
+            name: BubbleAppNotification.arrangeBubbles,
+            object: nil
+        )
+
+        reconcileStickies()
+    }
+
+    func stop() {
+        flushPendingEdits()
+        cancellables.removeAll()
+        NotificationCenter.default.removeObserver(self)
+        tearDownAllStickies()
+        isRunning = false
+    }
+
+    var desktopBounds: CGRect {
+        if let main = NSScreen.main {
+            return main.visibleFrame
+        }
+        if let first = NSScreen.screens.first {
+            return first.visibleFrame
+        }
+        return CGRect(x: 0, y: 0, width: 1440, height: 900)
+    }
+
+    private func windowLevel(for appearance: StickyResolvedAppearance) -> NSWindow.Level {
+        if appearance.floatAboveWindows {
+            return .floating
+        }
+        return NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.desktopIconWindow)) + 1)
+    }
+
+    private func panelFrame(forCardFrame rect: CGRect) -> NSRect {
+        let inset = StickyLayoutGeometry.shadowInset
+        return rect.insetBy(dx: -inset, dy: -inset)
+    }
+
+    // MARK: Reconcile
+
+    func reconcileStickies() {
+        let settings = settingsStore.settings
+        guard settings.bubblesEnabled, settings.displayMode == .stickies else {
+            flushPendingEdits()
+            tearDownAllStickies()
+            return
+        }
+
+        let pinned = store.pinnedEntries
+        let activeIDs = Set(pinned.map(\.id))
+
+        for existingID in Array(panels.keys) where !activeIDs.contains(existingID) {
+            removeSticky(id: existingID)
+        }
+
+        let bounds = desktopBounds
+        var placedFrames: [CGRect] = Array(cardFrames.values)
+
+        for (index, entry) in pinned.enumerated() {
+            let noteState = stickyStateStore.state(for: entry.id)
+            let appearance = StickyResolvedAppearance.resolve(
+                entry: entry,
+                settings: settings,
+                noteState: noteState
+            )
+
+            if let panel = panels[entry.id], let vm = viewModels[entry.id] {
+                vm.entry = entry
+                vm.settings = settings
+                vm.noteState = noteState
+                if !vm.isEditingNotes && vm.draftNotes != entry.notes {
+                    vm.draftNotes = entry.notes
+                }
+
+                let desiredLevel = windowLevel(for: appearance)
+                if panel.level != desiredLevel {
+                    panel.level = desiredLevel
+                }
+
+                if activeDragID != entry.id && activeResizeID != entry.id {
+                    let resolvedFrame = resolvedCardFrame(
+                        for: entry.id,
+                        index: index,
+                        noteState: noteState,
+                        settings: settings,
+                        bounds: bounds,
+                        existingFrames: placedFrames
+                    )
+                    if cardFrames[entry.id] != resolvedFrame {
+                        cardFrames[entry.id] = resolvedFrame
+                        let targetPanelFrame = panelFrame(forCardFrame: resolvedFrame)
+                        if panel.frame != targetPanelFrame {
+                            panel.setFrame(targetPanelFrame, display: true)
+                        }
+                    }
+                }
+
+                if !panel.isVisible {
+                    panel.orderFrontRegardless()
+                }
+            } else {
+                let cardFrame = resolvedCardFrame(
+                    for: entry.id,
+                    index: index,
+                    noteState: noteState,
+                    settings: settings,
+                    bounds: bounds,
+                    existingFrames: placedFrames
+                )
+                placedFrames.append(cardFrame)
+                spawnSticky(
+                    entry: entry,
+                    settings: settings,
+                    noteState: noteState,
+                    appearance: appearance,
+                    cardFrame: cardFrame
+                )
+            }
+        }
+    }
+
+    private func resolvedCardFrame(
+        for id: String,
+        index: Int,
+        noteState: StickyNoteState,
+        settings: BubbleSettings,
+        bounds: CGRect,
+        existingFrames: [CGRect]
+    ) -> CGRect {
+        let defaultW = CGFloat(settings.sticky.clamped.defaultWidth)
+        let defaultH = CGFloat(settings.sticky.clamped.defaultHeight)
+
+        let width = noteState.width.map { CGFloat($0) } ?? defaultW
+        let expandedHeight = noteState.height.map { CGFloat($0) } ?? defaultH
+        let height = noteState.isCollapsed ? StickyLayoutGeometry.collapsedHeight : expandedHeight
+
+        if let ox = noteState.originX, let oy = noteState.originY {
+            // Keep top edge anchored if height tracks global default or collapsed state
+            if let current = cardFrames[id], abs(current.height - height) > 0.5 {
+                let anchoredY = current.maxY - height
+                return StickyLayoutGeometry.clampedFrame(
+                    CGRect(x: CGFloat(ox), y: anchoredY, width: width, height: height),
+                    in: bounds,
+                    isCollapsed: noteState.isCollapsed
+                )
+            }
+            return StickyLayoutGeometry.clampedFrame(
+                CGRect(x: CGFloat(ox), y: CGFloat(oy), width: width, height: height),
+                in: bounds,
+                isCollapsed: noteState.isCollapsed
+            )
+        }
+
+        if let current = cardFrames[id] {
+            let anchoredY = current.maxY - height
+            return StickyLayoutGeometry.clampedFrame(
+                CGRect(x: current.origin.x, y: anchoredY, width: width, height: height),
+                in: bounds,
+                isCollapsed: noteState.isCollapsed
+            )
+        }
+
+        let cascaded = StickyLayoutGeometry.defaultCascadeFrame(
+            index: index,
+            size: CGSize(width: width, height: expandedHeight),
+            bounds: bounds,
+            existingFrames: existingFrames
+        )
+        if noteState.isCollapsed {
+            return StickyLayoutGeometry.clampedFrame(
+                CGRect(
+                    x: cascaded.origin.x,
+                    y: cascaded.maxY - StickyLayoutGeometry.collapsedHeight,
+                    width: cascaded.width,
+                    height: StickyLayoutGeometry.collapsedHeight
+                ),
+                in: bounds,
+                isCollapsed: true
+            )
+        }
+        return cascaded
+    }
+
+    private func spawnSticky(
+        entry: Entry,
+        settings: BubbleSettings,
+        noteState: StickyNoteState,
+        appearance: StickyResolvedAppearance,
+        cardFrame: CGRect
+    ) {
+        let vm = StickyNoteViewModel(entry: entry, settings: settings, noteState: noteState)
+        wireCallbacks(for: entry.id, viewModel: vm)
+
+        let targetPanelFrame = panelFrame(forCardFrame: cardFrame)
+        let panel = StickyNotePanel(
+            contentRect: targetPanelFrame,
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = false
+        panel.isMovableByWindowBackground = false
+        panel.hidesOnDeactivate = false
+        panel.level = windowLevel(for: appearance)
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        panel.animationBehavior = .none
+        panel.isReleasedWhenClosed = false
+        panel.isRestorable = false
+
+        let hostingView = NSHostingView(rootView: StickyNoteHostView(viewModel: vm))
+        hostingView.wantsLayer = true
+        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        panel.contentView = hostingView
+
+        panel.setFrame(targetPanelFrame, display: true)
+        panel.orderFrontRegardless()
+
+        panels[entry.id] = panel
+        viewModels[entry.id] = vm
+        cardFrames[entry.id] = cardFrame
+    }
+
+    private func wireCallbacks(for entryID: String, viewModel vm: StickyNoteViewModel) {
+        vm.onDragStart = { [weak self] in
+            self?.beginDrag(id: entryID)
+        }
+        vm.onDragDelta = { [weak self] delta in
+            self?.updateDrag(id: entryID, delta: delta)
+        }
+        vm.onDragEnd = { [weak self] in
+            self?.endDrag(id: entryID)
+        }
+        vm.onResizeStart = { [weak self] in
+            self?.beginResize(id: entryID)
+        }
+        vm.onResizeDelta = { [weak self] delta in
+            self?.updateResize(id: entryID, delta: delta)
+        }
+        vm.onResizeEnd = { [weak self] in
+            self?.endResize(id: entryID)
+        }
+        vm.onDoubleClickHeader = { [weak self] in
+            self?.toggleCollapse(id: entryID)
+        }
+        vm.onContextMenu = { [weak self] event in
+            self?.presentContextMenu(entryID: entryID, event: event)
+        }
+        vm.onCommitNotes = { [weak self] newNotes in
+            self?.store.updateNotes(entryID, notes: newNotes)
+        }
+        vm.onToggleComplete = { [weak self] in
+            self?.flushPendingEdit(for: entryID)
+            self?.store.toggle(entryID)
+        }
+        vm.onUnpin = { [weak self] in
+            self?.flushPendingEdit(for: entryID)
+            self?.store.togglePin(entryID)
+        }
+        vm.onEditInMemo = { [weak self] in
+            self?.flushPendingEdit(for: entryID)
+            self?.openEntryInMemo(entryID)
+        }
+        vm.onUpdateState = { [weak self] transform in
+            self?.stickyStateStore.update(entryID, transform)
+        }
+        vm.onResetState = { [weak self] in
+            self?.stickyStateStore.resetVisualOverrides(for: entryID)
+        }
+        vm.onMakePanelKey = { [weak self] in
+            guard let panel = self?.panels[entryID] else { return }
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    private func removeSticky(id: String) {
+        flushPendingEdit(for: id)
+        if activeDragID == id { activeDragID = nil }
+        if activeResizeID == id { activeResizeID = nil }
+        panels[id]?.orderOut(nil)
+        panels[id]?.close()
+        panels[id] = nil
+        viewModels[id] = nil
+        cardFrames[id] = nil
+    }
+
+    private func tearDownAllStickies() {
+        for id in Array(panels.keys) {
+            panels[id]?.orderOut(nil)
+            panels[id]?.close()
+        }
+        panels.removeAll()
+        viewModels.removeAll()
+        cardFrames.removeAll()
+        activeDragID = nil
+        activeResizeID = nil
+    }
+
+    // MARK: Drag, Resize & Collapse
+
+    private func beginDrag(id: String) {
+        guard let current = cardFrames[id] else { return }
+        let noteState = stickyStateStore.state(for: id)
+        guard !noteState.isLocked else { return }
+        activeDragID = id
+        dragStartFrame = current
+        dragBounds = desktopBounds
+        dragOtherFrames = cardFrames.compactMap { $0.key == id ? nil : $0.value }
+        dragSnapEnabled = settingsStore.settings.sticky.snapToEdgesEnabled
+        dragIsCollapsed = noteState.isCollapsed
+        viewModels[id]?.isInteracting = true
+        panels[id]?.orderFront(nil)
+    }
+
+    private func updateDrag(id: String, delta: CGSize) {
+        guard activeDragID == id, let panel = panels[id] else { return }
+        let proposedOrigin = CGPoint(
+            x: dragStartFrame.origin.x + delta.width,
+            y: dragStartFrame.origin.y + delta.height
+        )
+
+        let resolvedOrigin: CGPoint
+        if dragSnapEnabled {
+            resolvedOrigin = StickyLayoutGeometry.snappedOrigin(
+                proposedOrigin: proposedOrigin,
+                size: dragStartFrame.size,
+                bounds: dragBounds,
+                otherFrames: dragOtherFrames
+            )
+        } else {
+            resolvedOrigin = proposedOrigin
+        }
+
+        let clamped = StickyLayoutGeometry.clampedFrame(
+            CGRect(origin: resolvedOrigin, size: dragStartFrame.size),
+            in: dragBounds,
+            isCollapsed: dragIsCollapsed
+        )
+        cardFrames[id] = clamped
+        let inset = StickyLayoutGeometry.shadowInset
+        panel.setFrameOrigin(CGPoint(x: clamped.origin.x - inset, y: clamped.origin.y - inset))
+    }
+
+    private func endDrag(id: String) {
+        guard activeDragID == id else { return }
+        activeDragID = nil
+        viewModels[id]?.isInteracting = false
+        if let finalFrame = cardFrames[id] {
+            stickyStateStore.setFrame(finalFrame, for: id)
+        }
+    }
+
+    private func beginResize(id: String) {
+        guard let current = cardFrames[id] else { return }
+        let noteState = stickyStateStore.state(for: id)
+        guard !noteState.isLocked, !noteState.isCollapsed else { return }
+        activeResizeID = id
+        resizeStartFrame = current
+        resizeBounds = desktopBounds
+        viewModels[id]?.isInteracting = true
+        panels[id]?.orderFront(nil)
+    }
+
+    private func updateResize(id: String, delta: CGSize) {
+        guard activeResizeID == id, let panel = panels[id] else { return }
+        let newFrame = StickyLayoutGeometry.resizedFrame(
+            from: resizeStartFrame,
+            screenDelta: delta,
+            bounds: resizeBounds
+        )
+        cardFrames[id] = newFrame
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        panel.setFrame(panelFrame(forCardFrame: newFrame), display: false)
+        CATransaction.commit()
+    }
+
+    private func endResize(id: String) {
+        guard activeResizeID == id else { return }
+        activeResizeID = nil
+        viewModels[id]?.isInteracting = false
+        if let finalFrame = cardFrames[id] {
+            stickyStateStore.setFrame(finalFrame, for: id)
+        }
+    }
+
+    private func toggleCollapse(id: String) {
+        guard let current = cardFrames[id], let panel = panels[id] else { return }
+        let state = stickyStateStore.state(for: id)
+        let willCollapse = !state.isCollapsed
+        let expandedH = state.height.map { CGFloat($0) }
+            ?? CGFloat(settingsStore.settings.sticky.defaultHeight)
+        let nextFrame = StickyLayoutGeometry.toggledCollapseFrame(
+            currentFrame: current,
+            savedExpandedHeight: expandedH,
+            collapse: willCollapse,
+            bounds: desktopBounds
+        )
+        cardFrames[id] = nextFrame
+        stickyStateStore.update(id) { s in
+            if willCollapse && !s.isCollapsed {
+                s.height = Double(current.height)
+            }
+            s.originX = Double(nextFrame.origin.x)
+            s.originY = Double(nextFrame.origin.y)
+            s.width = Double(nextFrame.width)
+            s.isCollapsed = willCollapse
+        }
+        panel.setFrame(panelFrame(forCardFrame: nextFrame), display: true)
+    }
+
+    func arrangeStickiesNeatly() {
+        let settings = settingsStore.settings
+        guard settings.bubblesEnabled, settings.displayMode == .stickies else { return }
+        let bounds = desktopBounds
+        var placed: [CGRect] = []
+
+        for (index, entry) in store.pinnedEntries.enumerated() {
+            let state = stickyStateStore.state(for: entry.id)
+            let w = state.width.map { CGFloat($0) } ?? CGFloat(settings.sticky.defaultWidth)
+            let expandedH = state.height.map { CGFloat($0) } ?? CGFloat(settings.sticky.defaultHeight)
+            let cascaded = StickyLayoutGeometry.defaultCascadeFrame(
+                index: index,
+                size: CGSize(width: w, height: expandedH),
+                bounds: bounds,
+                existingFrames: placed
+            )
+            let finalFrame: CGRect
+            if state.isCollapsed {
+                finalFrame = StickyLayoutGeometry.clampedFrame(
+                    CGRect(
+                        x: cascaded.origin.x,
+                        y: cascaded.maxY - StickyLayoutGeometry.collapsedHeight,
+                        width: cascaded.width,
+                        height: StickyLayoutGeometry.collapsedHeight
+                    ),
+                    in: bounds,
+                    isCollapsed: true
+                )
+            } else {
+                finalFrame = cascaded
+            }
+            placed.append(finalFrame)
+            cardFrames[entry.id] = finalFrame
+            stickyStateStore.setFrame(finalFrame, for: entry.id)
+            panels[entry.id]?.setFrame(panelFrame(forCardFrame: finalFrame), display: true)
+        }
+    }
+
+    // MARK: Inline Editing Flush
+
+    func flushPendingEdits() {
+        for id in Array(viewModels.keys) {
+            flushPendingEdit(for: id)
+        }
+    }
+
+    private func flushPendingEdit(for id: String) {
+        guard let vm = viewModels[id],
+              let latest = vm.flushDraftIfNeeded(),
+              let entry = store.entries.first(where: { $0.id == id }) else { return }
+        if latest.trimmingCharacters(in: .whitespacesAndNewlines) != entry.notes {
+            store.updateNotes(id, notes: latest)
+        }
+    }
+
+    // MARK: Notifications
+
+    @objc private func handleScreenParametersChanged() {
+        reconcileStickies()
+    }
+
+    @objc private func handleArrangeRequested() {
+        arrangeStickiesNeatly()
+    }
+
+    // MARK: Main Memo Window & Context Menu
+
+    func openEntryInMemo(_ entryID: String) {
+        if hasVisibleMainWindow() {
+            activateMainMemoWindow()
+            NotificationCenter.default.post(
+                name: BubbleAppNotification.focusEntry,
+                object: nil,
+                userInfo: ["entryID": entryID]
+            )
+        } else {
+            pendingFocusEntryID = entryID
+            openMainWindowHandler?()
+            activateMainMemoWindow()
+        }
+    }
+
+    func openSettings() {
+        if hasVisibleMainWindow() {
+            activateMainMemoWindow()
+            NotificationCenter.default.post(name: BubbleAppNotification.openSettings, object: nil)
+        } else {
+            pendingOpenSettings = true
+            openMainWindowHandler?()
+            activateMainMemoWindow()
+        }
+    }
+
+    private func hasVisibleMainWindow() -> Bool {
+        NSApp.windows.contains { win in
+            !(win is BubbleStagePanel) && !(win is StickyNotePanel)
+                && win.canBecomeMain && (win.isVisible || win.isMiniaturized)
+        }
+    }
+
+    private func activateMainMemoWindow() {
+        NSApp.activate(ignoringOtherApps: true)
+        for window in NSApp.windows
+        where !(window is BubbleStagePanel) && !(window is StickyNotePanel) && window.canBecomeMain {
+            if window.isMiniaturized {
+                window.deminiaturize(nil)
+            }
+            window.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func presentContextMenu(entryID: String, event: NSEvent) {
+        guard let entry = store.entries.first(where: { $0.id == entryID }),
+              let panel = panels[entryID],
+              let hostView = panel.contentView else { return }
+
+        let state = stickyStateStore.state(for: entryID)
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        let completeItem = NSMenuItem(
+            title: entry.done ? "Reopen" : "Mark Complete",
+            action: #selector(menuToggleComplete(_:)),
+            keyEquivalent: ""
+        )
+        completeItem.target = self
+        completeItem.representedObject = entryID
+        completeItem.image = NSImage(systemSymbolName: "checkmark.circle", accessibilityDescription: nil)
+        menu.addItem(completeItem)
+
+        let openItem = NSMenuItem(
+            title: "Edit in Memo…",
+            action: #selector(menuEditEntry(_:)),
+            keyEquivalent: ""
+        )
+        openItem.target = self
+        openItem.representedObject = entryID
+        openItem.image = NSImage(systemSymbolName: "pencil", accessibilityDescription: nil)
+        menu.addItem(openItem)
+
+        menu.addItem(.separator())
+
+        // Color submenu
+        let colorSubmenu = NSMenu()
+        let activeColor = BubbleColor.normalize(state.colorHex) ?? BubbleColor.normalize(entry.bubbleColorHex)
+        for swatch in StickyColor.swatches {
+            let item = NSMenuItem(
+                title: swatch.name,
+                action: #selector(menuPickStickyColor(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = [entryID, swatch.hex]
+            item.image = Self.makeSwatchIcon(hex: swatch.hex)
+            item.state = (activeColor == swatch.hex) ? .on : .off
+            colorSubmenu.addItem(item)
+        }
+        colorSubmenu.addItem(.separator())
+        let defaultColorItem = NSMenuItem(
+            title: "Use Default Color",
+            action: #selector(menuPickStickyColor(_:)),
+            keyEquivalent: ""
+        )
+        defaultColorItem.target = self
+        defaultColorItem.representedObject = [entryID, ""]
+        defaultColorItem.state = (state.colorHex == nil && entry.bubbleColorHex == nil) ? .on : .off
+        colorSubmenu.addItem(defaultColorItem)
+
+        let colorRoot = NSMenuItem(title: "Sticky Color", action: nil, keyEquivalent: "")
+        colorRoot.image = NSImage(systemSymbolName: "paintpalette", accessibilityDescription: nil)
+        colorRoot.submenu = colorSubmenu
+        menu.addItem(colorRoot)
+
+        // Transparency submenu
+        let opacitySubmenu = NSMenu()
+        let presets: [(String, Double)] = [
+            ("20%", 0.20), ("40%", 0.40), ("60%", 0.60),
+            ("80%", 0.80), ("90%", 0.90), ("100% (Solid)", 1.00)
+        ]
+        for (title, val) in presets {
+            let item = NSMenuItem(
+                title: title,
+                action: #selector(menuPickOpacity(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = [entryID, val] as [Any]
+            if let currentOp = state.opacity, abs(currentOp - val) < 0.02 {
+                item.state = .on
+            }
+            opacitySubmenu.addItem(item)
+        }
+        opacitySubmenu.addItem(.separator())
+        let defaultOpacityItem = NSMenuItem(
+            title: "Use Default Transparency",
+            action: #selector(menuPickOpacity(_:)),
+            keyEquivalent: ""
+        )
+        defaultOpacityItem.target = self
+        defaultOpacityItem.representedObject = [entryID, -1.0] as [Any]
+        defaultOpacityItem.state = (state.opacity == nil) ? .on : .off
+        opacitySubmenu.addItem(defaultOpacityItem)
+
+        let opacityRoot = NSMenuItem(title: "Transparency", action: nil, keyEquivalent: "")
+        opacityRoot.image = NSImage(systemSymbolName: "circle.lefthalf.filled", accessibilityDescription: nil)
+        opacityRoot.submenu = opacitySubmenu
+        menu.addItem(opacityRoot)
+
+        let collapseItem = NSMenuItem(
+            title: state.isCollapsed ? "Expand Note" : "Collapse Note",
+            action: #selector(menuToggleCollapse(_:)),
+            keyEquivalent: ""
+        )
+        collapseItem.target = self
+        collapseItem.representedObject = entryID
+        menu.addItem(collapseItem)
+
+        let floatValue = state.floatAboveWindows ?? settingsStore.settings.floatAboveWindows
+        let floatItem = NSMenuItem(
+            title: "Float Above Windows",
+            action: #selector(menuToggleFloat(_:)),
+            keyEquivalent: ""
+        )
+        floatItem.target = self
+        floatItem.representedObject = entryID
+        floatItem.state = floatValue ? .on : .off
+        menu.addItem(floatItem)
+
+        let lockItem = NSMenuItem(
+            title: "Lock Position & Size",
+            action: #selector(menuToggleLock(_:)),
+            keyEquivalent: ""
+        )
+        lockItem.target = self
+        lockItem.representedObject = entryID
+        lockItem.state = state.isLocked ? .on : .off
+        menu.addItem(lockItem)
+
+        let resetItem = NSMenuItem(
+            title: "Reset Note Style to Defaults",
+            action: #selector(menuResetStyle(_:)),
+            keyEquivalent: ""
+        )
+        resetItem.target = self
+        resetItem.representedObject = entryID
+        resetItem.isEnabled = state.hasVisualOverrides
+        menu.addItem(resetItem)
+
+        menu.addItem(.separator())
+
+        let tidyItem = NSMenuItem(
+            title: "Tidy Desktop Stickies",
+            action: #selector(menuArrangeStickies(_:)),
+            keyEquivalent: ""
+        )
+        tidyItem.target = self
+        menu.addItem(tidyItem)
+
+        let switchItem = NSMenuItem(
+            title: "Switch to Desktop Bubbles",
+            action: #selector(menuSwitchToBubbles(_:)),
+            keyEquivalent: ""
+        )
+        switchItem.target = self
+        switchItem.image = NSImage(systemSymbolName: "circle.circle", accessibilityDescription: nil)
+        menu.addItem(switchItem)
+
+        let unpinItem = NSMenuItem(
+            title: "Unpin from Desktop",
+            action: #selector(menuUnpinEntry(_:)),
+            keyEquivalent: ""
+        )
+        unpinItem.target = self
+        unpinItem.representedObject = entryID
+        unpinItem.image = NSImage(systemSymbolName: "pin.slash", accessibilityDescription: nil)
+        menu.addItem(unpinItem)
+
+        menu.addItem(.separator())
+
+        let settingsItem = NSMenuItem(
+            title: "Desktop Stickies Settings…",
+            action: #selector(menuOpenSettings(_:)),
+            keyEquivalent: ""
+        )
+        settingsItem.target = self
+        settingsItem.image = NSImage(systemSymbolName: "slider.horizontal.3", accessibilityDescription: nil)
+        menu.addItem(settingsItem)
+
+        NSMenu.popUpContextMenu(menu, with: event, for: hostView)
+    }
+
+    @objc private func menuToggleComplete(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        flushPendingEdit(for: id)
+        store.toggle(id)
+    }
+
+    @objc private func menuEditEntry(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        flushPendingEdit(for: id)
+        openEntryInMemo(id)
+    }
+
+    @objc private func menuPickStickyColor(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2 else { return }
+        let id = pair[0]
+        let hex = pair[1]
+        if hex.isEmpty {
+            stickyStateStore.update(id) { $0.colorHex = nil }
+            store.setBubbleColor(id, hex: nil)
+        } else {
+            stickyStateStore.update(id) { $0.colorHex = hex }
+        }
+    }
+
+    @objc private func menuPickOpacity(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [Any],
+              pair.count == 2,
+              let id = pair[0] as? String,
+              let val = pair[1] as? Double else { return }
+        stickyStateStore.update(id) { $0.opacity = val < 0 ? nil : val }
+    }
+
+    @objc private func menuToggleCollapse(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        toggleCollapse(id: id)
+    }
+
+    @objc private func menuToggleFloat(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        let current = stickyStateStore.state(for: id).floatAboveWindows ?? settingsStore.settings.floatAboveWindows
+        stickyStateStore.update(id) { $0.floatAboveWindows = !current }
+    }
+
+    @objc private func menuToggleLock(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        stickyStateStore.update(id) { $0.isLocked.toggle() }
+    }
+
+    @objc private func menuResetStyle(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        stickyStateStore.resetVisualOverrides(for: id)
+    }
+
+    @objc private func menuArrangeStickies(_ sender: NSMenuItem) {
+        arrangeStickiesNeatly()
+    }
+
+    @objc private func menuSwitchToBubbles(_ sender: NSMenuItem) {
+        flushPendingEdits()
+        settingsStore.update { $0.displayMode = .bubbles }
+    }
+
+    @objc private func menuUnpinEntry(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        flushPendingEdit(for: id)
+        store.togglePin(id)
+    }
+
+    @objc private func menuOpenSettings(_ sender: NSMenuItem) {
+        openSettings()
+    }
+
+    private static func makeSwatchIcon(hex: String) -> NSImage {
+        let size = NSSize(width: 13, height: 13)
+        return NSImage(size: size, flipped: false) { rect in
+            let insetRect = rect.insetBy(dx: 0.75, dy: 0.75)
+            let path = NSBezierPath(roundedRect: insetRect, xRadius: 3, yRadius: 3)
+            BubbleColor.nsColor(hex).setFill()
+            path.fill()
+            NSColor.black.withAlphaComponent(0.25).setStroke()
+            path.lineWidth = 0.85
+            path.stroke()
+            return true
+        }
+    }
+}
