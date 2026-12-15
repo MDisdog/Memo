@@ -80,8 +80,8 @@ jobs:
         run: |
           ASSET_NAME="Memo-macos-arm64.zip"
           ditto -c -k --sequesterRsrc --keepParent dist/Memo.app "dist/$ASSET_NAME"
-          SHA256="$(shasum -a 256 "dist/$ASSET_NAME" | awk '{print $1}')"
-          PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          export SHA256="$(shasum -a 256 "dist/$ASSET_NAME" | awk '{print $1}')"
+          export PUBLISHED_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
           python3 - <<'PY'
           import json, os
@@ -139,6 +139,7 @@ jobs:
             gh release create "$RELEASE_TAG" \
               dist/Memo-macos-arm64.zip \
               dist/update-manifest.json \
+              --target "$GITHUB_SHA" \
               --title "$TITLE" \
               --notes-file dist/release-notes.md \
               --latest
