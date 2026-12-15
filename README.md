@@ -22,15 +22,23 @@ Inside **Memo.app**:
 - When a newer build is available, click **Update & Relaunch** — Memo verifies the SHA-256 checksum and `codesign` signature, swaps `Memo.app` in place, and relaunches automatically.
 - Your planner data lives in `~/Library/Application Support/Memo/Planner.json` and is never touched during updates.
 
-## Build & Test Locally
+## Build, Test & Ship Locally
 
 Requires macOS 14+ and Xcode Command Line Tools (`xcrun swiftc`, `clang`).
 
 ```sh
 cd mac
-./test.sh                  # Run unit tests
-./build.sh                 # Build ../Memo.app
-./build.sh ~/Applications/Memo.app
+./test.sh                              # Run unit tests
+./build.sh --fast /tmp/Memo-dev.app    # Fast unoptimized dev build (-Onone)
+./build.sh ~/Applications/Memo.app     # Optimized release build (-O)
+./ship.sh "Fix #1: description"        # Test, push main, publish GitHub Release, update ~/Applications/Memo.app
+```
+
+You can also browse and triage issues from Terminal:
+
+```sh
+gh issue list
+gh issue view <number>
 ```
 
 See [mac/README.md](mac/README.md) for architecture and feature notes.
