@@ -6,13 +6,26 @@ Memo is a native macOS planner built with SwiftUI and AppKit to keep tasks, exam
 
 ## Download & Install
 
+### Option 1: One-Line Terminal Install *(Recommended — No Gatekeeper Popup)*
+
+Downloads directly without a browser quarantine flag, installs into `/Applications`, and launches Memo:
+
+```sh
+curl -fL https://github.com/MDisdog/Memo/releases/latest/download/Memo-macos-arm64.zip -o /tmp/Memo.zip && ditto -xk /tmp/Memo.zip /Applications && rm -f /tmp/Memo.zip && open /Applications/Memo.app
+```
+
+### Option 2: Download from GitHub Releases in a Browser
+
 1. Download the latest `Memo-macos-arm64.zip` from **[GitHub Releases](https://github.com/MDisdog/Memo/releases/latest)**.
-2. Unzip it and move `Memo.app` into `~/Applications/` (or `/Applications/`).
-3. Because releases are ad-hoc signed rather than Apple-notarized, if macOS Gatekeeper warns on first launch after a browser download, clear quarantine once in Terminal:
+2. Unzip it and move `Memo.app` into `/Applications` (or `~/Applications`).
+3. **If macOS blocks launch with only "Move to Trash" (「移到废纸篓」/「已损坏」):** Releases are ad-hoc signed without Apple notarization, so browser downloads receive a macOS quarantine attribute. Clear it once in Terminal *(works for both "Apple could not verify" and "is damaged" alerts)*:
    ```sh
-   xattr -cr ~/Applications/Memo.app
+   xattr -cr /Applications/Memo.app
    ```
-   *(Updates installed via Memo's built-in updater clear quarantine automatically.)*
+   *(If `Memo.app` is in another folder, type `xattr -cr ` with a trailing space, drag `Memo.app` into Terminal, and press Return.)*
+4. **Without Terminal *(only when macOS says "Apple could not verify")*:** Click **Done** (do not click Move to Trash) → open **System Settings → Privacy & Security** → scroll to the bottom and click **Open Anyway** next to Memo. *(If macOS says the app "is damaged", System Settings will not show "Open Anyway" — use `xattr -cr` above.)*
+
+*(This is a one-time step. Future updates via **Memo → Check for Updates…** clear quarantine automatically.)*
 
 ## Highlights
 

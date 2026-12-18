@@ -140,7 +140,18 @@ release_notes = (
     f"## Memo v{short_version} (build {build_number})\n\n"
     f"- **Commit:** `{commit_sha}` — {commit_subject}\n"
     f"- **Archive:** `{asset_name}`\n"
-    f"- **SHA-256:** `{sha256}`\n"
+    f"- **SHA-256:** `{sha256}`\n\n"
+    "### Install & First Launch (macOS Gatekeeper)\n\n"
+    "**One-line Terminal install (recommended — no Gatekeeper popup):**\n"
+    "```sh\n"
+    "curl -fL https://github.com/MDisdog/Memo/releases/latest/download/Memo-macos-arm64.zip -o /tmp/Memo.zip && ditto -xk /tmp/Memo.zip /Applications && rm -f /tmp/Memo.zip && open /Applications/Memo.app\n"
+    "```\n\n"
+    "**If downloaded via browser and macOS only shows \"Move to Trash\" (「移到废纸篓」/「已损坏」):**\n"
+    "Move `Memo.app` to `/Applications`, then clear the browser quarantine attribute once in Terminal:\n"
+    "```sh\n"
+    "xattr -cr /Applications/Memo.app\n"
+    "```\n"
+    "*(If the alert says \"Apple could not verify\", you can alternatively click **Done** → **System Settings → Privacy & Security** → **Open Anyway**. Future in-app updates clear quarantine automatically.)*\n"
 )
 with open(os.path.join(stage_dir, "release-notes.md"), "w", encoding="utf-8") as f:
     f.write(release_notes)
