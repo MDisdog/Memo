@@ -17,6 +17,7 @@ xcrun swiftc -O -target "$arch-apple-macosx14.0" \
   "$source_dir/Sources/StickyModels.swift" \
   "$source_dir/Sources/BubblePhysics.swift" \
   "$source_dir/Sources/BubbleCohesionGeometry.swift" \
+  "$source_dir/Sources/BubbleOpticsRenderer.swift" \
   "$source_dir/Sources/BubbleStick.swift" \
   "$source_dir/Sources/BubbleTiltProvider.swift" \
   "$source_dir/Sources/AppUpdater.swift" \

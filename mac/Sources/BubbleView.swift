@@ -67,9 +67,9 @@ final class BubbleViewModel: ObservableObject {
 
 // MARK: - Crystal-Clear Apple Liquid Glass Optical Layers
 
-/// Pure optical glass sphere: ultra-transparent interior showing sharp desktop content
-/// underneath, paired with 3D lens thickness bevels, top-right specular rim arc,
-/// bottom caustic bounce crescent, and micro chromatic dispersion.
+/// Pure optical glass sphere: procedurally shaded 3D soap-film / Liquid Glass orb
+/// with ultra-transparent interior, Beer-Lambert limb depth, thin-film iridescence,
+/// lower-right refracted caustic, conformal upper-left window glint, and crisp vector bevels.
 struct BubbleOpticalLayers: View {
     let diameter: CGFloat
     let colorHex: String
@@ -80,16 +80,30 @@ struct BubbleOpticalLayers: View {
     let isDragging: Bool
     let reduceTransparency: Bool
 
+    @Environment(\.displayScale) private var displayScale
+
     private var isClearGlass: Bool { BubbleColor.isClear(colorHex) }
     private var tint: Color { BubbleColor.color(colorHex) }
-    private var normOpacity: Double { BubbleMetrics.normalizedOpacity(opacity) }
+
+    private var opticsSpec: BubbleOpticsSpec {
+        BubbleOpticsSpec(
+            diameter: diameter,
+            displayScale: displayScale,
+            colorHex: colorHex,
+            opacity: opacity,
+            isHighlighted: isHovered || isDragging,
+            reduceTransparency: reduceTransparency
+        )
+    }
 
     var body: some View {
         ZStack {
-            crystalGlassBody
-            innerLensThicknessBevel
-            causticAndSpecularArcs
-            chromaticDispersionRim
+            if let cgImage = BubbleOpticsRenderer.image(for: opticsSpec) {
+                Image(decorative: cgImage, scale: 1.0)
+                    .resizable()
+                    .interpolation(.high)
+                    .frame(width: diameter, height: diameter)
+            }
             precisionBevelRim
             if let edge = adheredEdge, squish > 0.10 {
                 meniscusContactGlow(for: edge, intensity: squish)
@@ -99,283 +113,38 @@ struct BubbleOpticalLayers: View {
         .allowsHitTesting(false)
     }
 
-    /// Ultra-transparent Fresnel liquid-film surface: keeps the center crystal clear
-    /// while concentrating luminous soap-film curvature and iridescent sheen toward the perimeter.
-    @ViewBuilder
-    private var crystalGlassBody: some View {
-        if reduceTransparency {
+    /// Razor-sharp Retina vector outer refractive hairline + asymmetric specular rim
+    /// synchronized with the 10:30 upper-left key pole (0.647) and 4:45 caustic pole (0.144).
+    private var precisionBevelRim: some View {
+        let boost = (isHovered || isDragging) ? 0.14 : 0.0
+        let rimTint = isClearGlass ? Color(red: 0.86, green: 0.94, blue: 1.0) : tint
+        return ZStack {
             Circle()
-                .fill(
-                    LinearGradient(
-                        colors: isClearGlass
-                            ? [Color(red: 0.22, green: 0.25, blue: 0.30), Color(red: 0.14, green: 0.17, blue: 0.22)]
-                            : [tint.opacity(0.88), tint.opacity(0.72)],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    )
+                .strokeBorder(
+                    Color(red: 0.04, green: 0.07, blue: 0.14).opacity(reduceTransparency ? 0.18 : 0.11),
+                    lineWidth: 0.55
                 )
-        } else if isClearGlass {
-            ZStack {
-                RadialGradient(
-                    stops: [
-                        .init(color: .white.opacity(0.01 + normOpacity * 0.12), location: 0.00),
-                        .init(color: Color(red: 0.86, green: 0.94, blue: 1.0).opacity(0.03 + normOpacity * 0.18), location: 0.62),
-                        .init(color: Color(red: 0.78, green: 0.90, blue: 1.0).opacity(0.10 + normOpacity * 0.26), location: 0.84),
-                        .init(color: .white.opacity(0.20 + normOpacity * 0.34), location: 0.96),
-                        .init(color: .white.opacity(0.32 + normOpacity * 0.36), location: 0.995),
-                        .init(color: .clear, location: 1.00)
-                    ],
-                    center: .center,
-                    startRadius: 0,
-                    endRadius: diameter * 0.50
-                )
-                // Soft soap-film pearl/ice iridescence confined strictly to the outer 20% shell
-                Circle()
-                    .strokeBorder(
-                        AngularGradient(
-                            stops: [
-                                .init(color: Color(red: 0.72, green: 0.88, blue: 1.0).opacity(0.16), location: 0.00),
-                                .init(color: Color(red: 0.95, green: 0.90, blue: 1.0).opacity(0.14), location: 0.25),
-                                .init(color: Color(red: 0.72, green: 0.96, blue: 0.98).opacity(0.18), location: 0.50),
-                                .init(color: Color(red: 1.0, green: 0.95, blue: 0.88).opacity(0.15), location: 0.75),
-                                .init(color: Color(red: 0.72, green: 0.88, blue: 1.0).opacity(0.16), location: 1.00)
-                            ],
-                            center: .center
-                        ),
-                        lineWidth: max(4.0, diameter * 0.085)
-                    )
-                    .blur(radius: max(2.2, diameter * 0.032))
-            }
-            .clipShape(Circle())
-        } else {
-            ZStack {
-                RadialGradient(
-                    stops: [
-                        .init(color: tint.opacity(0.02 + normOpacity * 0.16), location: 0.00),
-                        .init(color: tint.opacity(0.06 + normOpacity * 0.24), location: 0.64),
-                        .init(color: tint.opacity(0.14 + normOpacity * 0.34), location: 0.86),
-                        .init(color: tint.opacity(0.24 + normOpacity * 0.42), location: 0.97),
-                        .init(color: .white.opacity(0.28), location: 0.995),
-                        .init(color: .clear, location: 1.00)
-                    ],
-                    center: .center,
-                    startRadius: 0,
-                    endRadius: diameter * 0.50
-                )
-                Circle()
-                    .strokeBorder(
-                        LinearGradient(
-                            colors: [
-                                .white.opacity(0.22),
-                                tint.opacity(0.24),
-                                Color(red: 0.82, green: 0.94, blue: 1.0).opacity(0.18)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        ),
-                        lineWidth: max(3.5, diameter * 0.075)
-                    )
-                    .blur(radius: max(2.0, diameter * 0.028))
-            }
-            .clipShape(Circle())
-        }
-    }
-
-    /// Subtle 3D spherical inner-refraction depth band right inside the perimeter (never clouds the center).
-    private var innerLensThicknessBevel: some View {
-        ZStack {
-            Circle()
-                .inset(by: 3.2)
-                .stroke(
-                    LinearGradient(
-                        colors: [
-                            .black.opacity(0.09),
-                            .clear,
-                            .black.opacity(0.11)
-                        ],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    lineWidth: 2.4
-                )
-                .blur(radius: 1.6)
-                .clipShape(Circle())
 
             Circle()
-                .inset(by: 2.0)
-                .stroke(
+                .inset(by: 0.35)
+                .strokeBorder(
                     AngularGradient(
                         stops: [
-                            .init(color: .clear, location: 0.00),
-                            .init(color: .white.opacity(0.18), location: 0.14),
-                            .init(color: .white.opacity(0.32), location: 0.25),
-                            .init(color: .white.opacity(0.14), location: 0.36),
-                            .init(color: .clear, location: 0.48),
-                            .init(color: .black.opacity(0.09), location: 0.62),
-                            .init(color: .white.opacity(0.24), location: 0.83),
-                            .init(color: .clear, location: 0.95),
-                            .init(color: .clear, location: 1.00)
+                            .init(color: .white.opacity(0.24 + boost), location: 0.00),
+                            .init(color: .white.opacity(0.88 + boost * 0.6), location: 0.144),
+                            .init(color: rimTint.opacity(0.42 + boost), location: 0.27),
+                            .init(color: Color(red: 0.72, green: 0.85, blue: 1.0).opacity(0.22 + boost), location: 0.42),
+                            .init(color: rimTint.opacity(0.36 + boost), location: 0.54),
+                            .init(color: .white.opacity(0.94 + boost * 0.5), location: 0.647),
+                            .init(color: Color(red: 0.84, green: 0.94, blue: 1.0).opacity(0.46 + boost), location: 0.76),
+                            .init(color: .white.opacity(0.20 + boost), location: 0.90),
+                            .init(color: .white.opacity(0.24 + boost), location: 1.00)
                         ],
                         center: .center
                     ),
-                    lineWidth: 2.6
+                    lineWidth: (isHovered || isDragging) ? 1.0 : 0.75
                 )
-                .blur(radius: 1.0)
-                .clipShape(Circle())
         }
-    }
-
-    private var causticAndSpecularArcs: some View {
-        ZStack {
-            // Subtle narrow inward bottom caustic bounce glow
-            Circle()
-                .trim(from: 0.14, to: 0.36)
-                .stroke(
-                    LinearGradient(
-                        colors: [.clear, .white.opacity(reduceTransparency ? 0.28 : 0.62), .clear],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    ),
-                    style: StrokeStyle(lineWidth: 3.2, lineCap: .round)
-                )
-                .padding(1.6)
-                .blur(radius: 2.0)
-                .clipShape(Circle())
-
-            // Crisp bottom caustic rim highlight
-            Circle()
-                .trim(from: 0.15, to: 0.35)
-                .stroke(
-                    LinearGradient(
-                        colors: [.clear, .white.opacity(reduceTransparency ? 0.45 : 0.94), .clear],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    ),
-                    style: StrokeStyle(lineWidth: 1.3, lineCap: .round)
-                )
-                .padding(0.65)
-
-            // Lower-right warm-pearl bounce caustic crescent
-            Circle()
-                .trim(from: 0.08, to: 0.26)
-                .stroke(
-                    LinearGradient(
-                        colors: [
-                            .clear,
-                            Color(red: 1.0, green: 0.97, blue: 0.91).opacity(reduceTransparency ? 0.16 : 0.34),
-                            .clear
-                        ],
-                        startPoint: .topTrailing,
-                        endPoint: .bottomLeading
-                    ),
-                    style: StrokeStyle(lineWidth: 2.4, lineCap: .round)
-                )
-                .padding(2.4)
-                .blur(radius: 2.2)
-                .clipShape(Circle())
-
-            // Upper-left delicate glass dome glint
-            Ellipse()
-                .fill(
-                    LinearGradient(
-                        colors: [.white.opacity(reduceTransparency ? 0.18 : 0.34), .clear],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-                .frame(width: diameter * 0.42, height: diameter * 0.16)
-                .rotationEffect(.degrees(-26))
-                .offset(x: -diameter * 0.10, y: -diameter * 0.27)
-                .blur(radius: 1.5)
-                .clipShape(Circle())
-
-            // Whisper-thin top-right specular sheen
-            Circle()
-                .trim(from: 0.74, to: 0.95)
-                .stroke(
-                    LinearGradient(
-                        colors: [.clear, .white.opacity(reduceTransparency ? 0.26 : 0.50), .clear],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    style: StrokeStyle(lineWidth: 2.0, lineCap: .round)
-                )
-                .padding(1.0)
-                .blur(radius: 1.2)
-                .clipShape(Circle())
-
-            // Crisp top-right specular rim line
-            Circle()
-                .trim(from: 0.74, to: 0.95)
-                .stroke(
-                    LinearGradient(
-                        colors: [.clear, .white.opacity(reduceTransparency ? 0.45 : 0.92), .clear],
-                        startPoint: .topLeading,
-                        endPoint: .bottomTrailing
-                    ),
-                    style: StrokeStyle(lineWidth: 1.2, lineCap: .round)
-                )
-                .padding(0.6)
-        }
-    }
-
-    private var chromaticDispersionRim: some View {
-        ZStack {
-            Circle()
-                .trim(from: 0.42, to: 0.62)
-                .stroke(
-                    LinearGradient(
-                        colors: [
-                            .clear,
-                            Color(red: 0.66, green: 0.78, blue: 1.0).opacity(reduceTransparency ? 0.14 : 0.34),
-                            .clear
-                        ],
-                        startPoint: .bottom,
-                        endPoint: .top
-                    ),
-                    style: StrokeStyle(lineWidth: 0.8, lineCap: .round)
-                )
-                .padding(0.55)
-
-            Circle()
-                .trim(from: 0.04, to: 0.20)
-                .stroke(
-                    LinearGradient(
-                        colors: [
-                            .clear,
-                            Color(red: 1.0, green: 0.96, blue: 0.88).opacity(reduceTransparency ? 0.14 : 0.28),
-                            .clear
-                        ],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    ),
-                    style: StrokeStyle(lineWidth: 0.8, lineCap: .round)
-                )
-                .padding(0.55)
-        }
-    }
-
-    private var precisionBevelRim: some View {
-        let boost = (isHovered || isDragging) ? 0.16 : 0.0
-        let rimTint = isClearGlass ? Color(red: 0.85, green: 0.94, blue: 1.0) : tint
-        return Circle()
-            .strokeBorder(
-                AngularGradient(
-                    stops: [
-                        .init(color: .white.opacity(0.24 + boost), location: 0.00),
-                        .init(color: rimTint.opacity(0.36 + boost), location: 0.14),
-                        .init(color: .white.opacity(0.92 + boost * 0.5), location: 0.25),
-                        .init(color: Color(red: 0.86, green: 0.95, blue: 1.0).opacity(0.32 + boost), location: 0.36),
-                        .init(color: Color(red: 0.70, green: 0.84, blue: 1.0).opacity(0.34 + boost), location: 0.50),
-                        .init(color: .white.opacity(0.22 + boost), location: 0.66),
-                        .init(color: .white.opacity(0.94 + boost * 0.5), location: 0.83),
-                        .init(color: rimTint.opacity(0.44 + boost), location: 0.94),
-                        .init(color: .white.opacity(0.24 + boost), location: 1.00)
-                    ],
-                    center: .center
-                ),
-                lineWidth: (isHovered || isDragging) ? 1.15 : 0.90
-            )
     }
 
     private func meniscusContactGlow(for edge: BubbleEdge, intensity: CGFloat) -> some View {
@@ -388,7 +157,7 @@ struct BubbleOpticalLayers: View {
         return Circle()
             .trim(from: 0.91, to: 1.0)
             .stroke(
-                .white.opacity(0.54 * Double(intensity)),
+                .white.opacity(0.58 * Double(intensity)),
                 style: StrokeStyle(lineWidth: 1.6, lineCap: .round)
             )
             .rotationEffect(.degrees(angle + 16))
@@ -470,9 +239,9 @@ struct BubbleTypographyStack: View {
                         Text(eyebrowText.uppercased())
                             .font(.system(size: max(8.0, diameter * 0.084), weight: .semibold, design: .default))
                             .tracking(0.45)
-                            .foregroundStyle(.white.opacity(0.86))
+                            .foregroundStyle(.white.opacity(0.90))
                             .lineLimit(1)
-                            .shadow(color: .black.opacity(0.42), radius: 1.8, x: 0, y: 0.6)
+                            .shadow(color: .black.opacity(0.48), radius: 1.2, x: 0, y: 0.55)
                     }
                 }
             }
@@ -483,8 +252,8 @@ struct BubbleTypographyStack: View {
                 .lineLimit(diameter < 96 ? 2 : 3)
                 .minimumScaleFactor(0.74)
                 .foregroundStyle(.white)
-                .shadow(color: .black.opacity(0.45), radius: 2.2, x: 0, y: 0.8)
-                .shadow(color: .black.opacity(0.20), radius: 5.0, x: 0, y: 1.5)
+                .shadow(color: .black.opacity(0.52), radius: 1.1, x: 0, y: 0.6)
+                .shadow(color: .black.opacity(0.24), radius: 4.2, x: 0, y: 1.4)
 
             if let badge = dueBadge, diameter >= 74 {
                 Text(badge.text)
@@ -495,25 +264,35 @@ struct BubbleTypographyStack: View {
                     .background(badgeBackground(badge), in: Capsule())
                     .overlay(
                         Capsule()
-                            .strokeBorder(.white.opacity(badge.isUrgent ? 0.36 : 0.24), lineWidth: 0.5)
+                            .strokeBorder(
+                                LinearGradient(
+                                    colors: [
+                                        .white.opacity(badge.isUrgent ? 0.54 : 0.44),
+                                        .white.opacity(0.14)
+                                    ],
+                                    startPoint: .top,
+                                    endPoint: .bottom
+                                ),
+                                lineWidth: 0.6
+                            )
                     )
-                    .shadow(color: .black.opacity(0.22), radius: 1.5, x: 0, y: 0.5)
+                    .shadow(color: .black.opacity(0.26), radius: 1.6, x: 0, y: 0.6)
                     .lineLimit(1)
             }
         }
         .padding(.horizontal, diameter * 0.14)
-        .padding(.vertical, diameter * 0.11)
+        .padding(.vertical, diameter * 0.12)
         .frame(width: diameter, height: diameter)
     }
 
     private func badgeBackground(_ badge: DueBadge) -> Color {
         if badge.isOverdue {
-            return Color(red: 0.90, green: 0.18, blue: 0.20).opacity(0.78)
+            return Color(red: 0.88, green: 0.16, blue: 0.20).opacity(0.76)
         }
         if badge.isUrgent {
-            return Color(red: 0.92, green: 0.48, blue: 0.04).opacity(0.72)
+            return Color(red: 0.90, green: 0.46, blue: 0.04).opacity(0.72)
         }
-        return Color.black.opacity(0.22)
+        return Color.black.opacity(0.28)
     }
 
     var accessibilitySummary: String {
@@ -565,6 +344,14 @@ struct BubbleFaceView: View {
 
     private var diameter: CGFloat { state.diameter }
 
+    private var causticShadowColor: Color {
+        if BubbleColor.isClear(state.colorHex) {
+            return Color.white.opacity(state.isDragging ? 0.18 : 0.11)
+        }
+        let norm = BubbleMetrics.normalizedOpacity(state.opacity)
+        return BubbleColor.color(state.colorHex).opacity((state.isDragging ? 0.26 : 0.17) + norm * 0.10)
+    }
+
     var body: some View {
         let typography = BubbleTypographyStack(entry: state.entry, diameter: diameter)
         ZStack {
@@ -582,10 +369,16 @@ struct BubbleFaceView: View {
         }
         .frame(width: diameter, height: diameter)
         .shadow(
-            color: .black.opacity(state.isDragging ? 0.22 : 0.14),
-            radius: state.isDragging ? 13 : 8,
+            color: causticShadowColor,
+            radius: state.isDragging ? 10 : 6,
+            x: diameter * 0.04,
+            y: diameter * 0.06
+        )
+        .shadow(
+            color: .black.opacity(state.isDragging ? 0.24 : 0.14),
+            radius: state.isDragging ? 14 : 9,
             x: 0,
-            y: state.isDragging ? 5 : 3
+            y: state.isDragging ? 5.5 : 3.2
         )
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(typography.accessibilitySummary)
@@ -593,14 +386,25 @@ struct BubbleFaceView: View {
     }
 }
 
-// MARK: - Exterior Diffused Sphere Shadow View
+// MARK: - Exterior Diffused Sphere Shadow & Caustic Glow View
 
-/// Draws a whisper-light ambient drop shadow strictly OUTSIDE the circular glass silhouette
-/// (using an even-odd punch-out clip) so the crystal-clear interior is never darkened or clouded.
+/// Draws a two-tier ambient drop shadow and subtle transmitted caustic floor glow strictly
+/// OUTSIDE the circular glass silhouette (using an even-odd punch-out clip) so the
+/// crystal-clear interior is never darkened or clouded.
 private final class BubbleSphereShadowView: NSView {
     var diameter: CGFloat {
         didSet {
             if abs(oldValue - diameter) > 0.1 { needsDisplay = true }
+        }
+    }
+    var colorHex: String {
+        didSet {
+            if oldValue != colorHex { needsDisplay = true }
+        }
+    }
+    var opacity: Double {
+        didSet {
+            if abs(oldValue - opacity) > 0.005 { needsDisplay = true }
         }
     }
     var isDragging: Bool = false {
@@ -614,8 +418,10 @@ private final class BubbleSphereShadowView: NSView {
         }
     }
 
-    init(frame: NSRect, diameter: CGFloat) {
+    init(frame: NSRect, diameter: CGFloat, colorHex: String, opacity: Double) {
         self.diameter = diameter
+        self.colorHex = colorHex
+        self.opacity = opacity
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
@@ -639,7 +445,7 @@ private final class BubbleSphereShadowView: NSView {
             center: center
         )
 
-        // Punch out the interior so the shadow only exists outside the glass sphere.
+        // Punch out the interior so the shadow and caustic glow only exist outside the glass sphere.
         let outsideClip = CGMutablePath()
         outsideClip.addRect(bounds)
         outsideClip.addPath(contourPath)
@@ -647,14 +453,54 @@ private final class BubbleSphereShadowView: NSView {
         cg.saveGState()
         cg.addPath(outsideClip)
         cg.clip(using: .evenOdd)
+
+        // 1. Soft wide elevation shadow
+        cg.saveGState()
         cg.setShadow(
-            offset: CGSize(width: 0, height: isDragging ? -6.0 : -3.0),
-            blur: isDragging ? 16.0 : 10.0,
-            color: NSColor.black.withAlphaComponent(isDragging ? 0.22 : 0.12).cgColor
+            offset: CGSize(width: 0, height: isDragging ? -7.5 : -3.5),
+            blur: isDragging ? 20.0 : 12.0,
+            color: NSColor.black.withAlphaComponent(isDragging ? 0.24 : 0.14).cgColor
         )
         cg.setFillColor(NSColor.black.cgColor)
         cg.addPath(contourPath)
         cg.fillPath()
+        cg.restoreGState()
+
+        // 2. Tight contact occlusion shadow
+        cg.saveGState()
+        cg.setShadow(
+            offset: CGSize(width: 0, height: isDragging ? -2.0 : -1.2),
+            blur: 3.5,
+            color: NSColor.black.withAlphaComponent(isDragging ? 0.08 : 0.10).cgColor
+        )
+        cg.setFillColor(NSColor.black.cgColor)
+        cg.addPath(contourPath)
+        cg.fillPath()
+        cg.restoreGState()
+
+        // 3. Subtle transmitted caustic floor glow toward lower-right (~4:45)
+        let isClear = BubbleColor.isClear(colorHex)
+        let normOp = BubbleMetrics.normalizedOpacity(opacity)
+        let causticColor: NSColor
+        if isClear {
+            causticColor = NSColor(srgbRed: 0.88, green: 0.95, blue: 1.0, alpha: isDragging ? 0.13 : 0.09)
+        } else {
+            let base = BubbleColor.nsColor(colorHex)
+            let lifted = base.blended(withFraction: 0.32, of: .white) ?? base
+            let alpha = (isDragging ? 0.24 : 0.16) + normOp * 0.08
+            causticColor = lifted.withAlphaComponent(alpha)
+        }
+        cg.saveGState()
+        cg.setShadow(
+            offset: CGSize(width: diameter * 0.055, height: -diameter * 0.085),
+            blur: isDragging ? 14.0 : 9.0,
+            color: causticColor.cgColor
+        )
+        cg.setFillColor(NSColor.black.cgColor)
+        cg.addPath(contourPath)
+        cg.fillPath()
+        cg.restoreGState()
+
         cg.restoreGState()
     }
 }
@@ -671,16 +517,26 @@ final class BubbleItemView: NSView {
     private let hostingView: NSHostingView<BubbleGlassContentView>
     private let bubbleClipContainer: NSView
     private let clipMaskLayer = CAShapeLayer()
+    private let contourDarkRimLayer = CAShapeLayer()
+    private let contourRimLayer = CAShapeLayer()
+    private let dynamicSpecularLayer = CALayer()
+    private let edgeContactGlowLayer = CAShapeLayer()
     private let stageView: NSView
     private let shadowView: BubbleSphereShadowView
 
     private var lastAppliedScale: CGFloat = 1.0
+    private var lastStretchVector: CGVector = .zero
+    private var lastLightShift: CGVector = .zero
     private var lastAppliedTransform: CATransform3D = CATransform3DIdentity
     private var lastClipPlanes: [BubbleClipPlane] = []
     private var isCurrentlyDragging = false
     private var isCurrentlyHovered = false
     private var reduceMotionEnabled: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
     private var accessibilityObserver: NSObjectProtocol?
+
+    private static let specularHighlightImage: CGImage? = makeSpecularHighlightImage()
+
+    var currentVisualScale: CGFloat { lastAppliedScale }
 
     init(state: BubbleRenderState, entryID: String) {
         self.entryID = entryID
@@ -694,7 +550,12 @@ final class BubbleItemView: NSView {
         let panelSize = BubbleMetrics.panelDimension(for: state.diameter)
         let panelBounds = NSRect(x: 0, y: 0, width: panelSize, height: panelSize)
         self.stageView = NSView(frame: panelBounds)
-        self.shadowView = BubbleSphereShadowView(frame: panelBounds, diameter: state.diameter)
+        self.shadowView = BubbleSphereShadowView(
+            frame: panelBounds,
+            diameter: state.diameter,
+            colorHex: state.colorHex,
+            opacity: state.opacity
+        )
 
         let inset = BubbleMetrics.canvasInset
         let containerRect = NSRect(x: inset, y: inset, width: state.diameter, height: state.diameter)
@@ -723,7 +584,53 @@ final class BubbleItemView: NSView {
         hostingView.frame = NSRect(origin: .zero, size: containerRect.size)
         bubbleClipContainer.addSubview(hostingView)
 
+        let noAnim: [String: CAAction] = [
+            "position": NSNull(),
+            "bounds": NSNull(),
+            "opacity": NSNull(),
+            "path": NSNull(),
+            "transform": NSNull(),
+            "hidden": NSNull()
+        ]
+
+        dynamicSpecularLayer.contents = Self.specularHighlightImage
+        dynamicSpecularLayer.contentsGravity = .resizeAspect
+        dynamicSpecularLayer.opacity = 0
+        dynamicSpecularLayer.actions = noAnim
+        bubbleClipContainer.layer?.addSublayer(dynamicSpecularLayer)
+
+        edgeContactGlowLayer.fillColor = nil
+        edgeContactGlowLayer.strokeColor = NSColor.white.withAlphaComponent(0.65).cgColor
+        edgeContactGlowLayer.lineWidth = 2.0
+        edgeContactGlowLayer.lineCap = .round
+        edgeContactGlowLayer.opacity = 0
+        edgeContactGlowLayer.isHidden = true
+        edgeContactGlowLayer.actions = noAnim
+        bubbleClipContainer.layer?.addSublayer(edgeContactGlowLayer)
+
+        layoutInternalOpticalLayers(diameter: state.diameter)
+
         clipMaskLayer.fillColor = NSColor.white.cgColor
+
+        contourDarkRimLayer.fillColor = nil
+        contourDarkRimLayer.strokeColor = NSColor(srgbRed: 0.04, green: 0.07, blue: 0.14, alpha: 0.14).cgColor
+        contourDarkRimLayer.lineWidth = 1.5
+        contourDarkRimLayer.lineJoin = .round
+        contourDarkRimLayer.lineCap = .round
+        contourDarkRimLayer.isHidden = true
+        contourDarkRimLayer.frame = containerRect
+        contourDarkRimLayer.actions = noAnim
+        stageView.layer?.addSublayer(contourDarkRimLayer)
+
+        contourRimLayer.fillColor = nil
+        contourRimLayer.strokeColor = NSColor.white.withAlphaComponent(0.64).cgColor
+        contourRimLayer.lineWidth = 1.0
+        contourRimLayer.lineJoin = .round
+        contourRimLayer.lineCap = .round
+        contourRimLayer.isHidden = true
+        contourRimLayer.frame = containerRect
+        contourRimLayer.actions = noAnim
+        stageView.layer?.addSublayer(contourRimLayer)
 
         updateRasterizationScale()
 
@@ -788,6 +695,8 @@ final class BubbleItemView: NSView {
         let diameterChanged = abs(circleDiameter - state.diameter) > 0.1
         circleDiameter = state.diameter
         shadowView.diameter = state.diameter
+        shadowView.colorHex = state.colorHex
+        shadowView.opacity = state.opacity
 
         if isCurrentlyDragging != state.isDragging || isCurrentlyHovered != state.isHovered {
             isCurrentlyDragging = state.isDragging
@@ -799,14 +708,20 @@ final class BubbleItemView: NSView {
             let rect = circleFrame
             bubbleClipContainer.frame = rect
             hostingView.frame = NSRect(origin: .zero, size: rect.size)
+            contourDarkRimLayer.frame = rect
+            contourRimLayer.frame = rect
+            layoutInternalOpticalLayers(diameter: state.diameter)
             if !lastClipPlanes.isEmpty {
                 let r = circleDiameter * 0.5
-                clipMaskLayer.frame = CGRect(x: 0, y: 0, width: circleDiameter, height: circleDiameter)
-                clipMaskLayer.path = BubbleCohesionGeometry.makeBubbleContourPath(
+                let contourPath = BubbleCohesionGeometry.makeBubbleContourPath(
                     radius: r,
                     clipPlanes: lastClipPlanes,
                     center: CGPoint(x: r, y: r)
                 )
+                clipMaskLayer.frame = CGRect(x: 0, y: 0, width: circleDiameter, height: circleDiameter)
+                clipMaskLayer.path = contourPath
+                contourDarkRimLayer.path = contourPath
+                contourRimLayer.path = contourPath
             }
         }
 
@@ -819,42 +734,54 @@ final class BubbleItemView: NSView {
     func applyCohesionContour(clipPlanes: [BubbleClipPlane]) {
         guard clipPlanes != lastClipPlanes else { return }
         lastClipPlanes = clipPlanes
-        shadowView.clipPlanes = clipPlanes
+
+        if Self.clipPlanesMeaningfullyChanged(shadowView.clipPlanes, clipPlanes) {
+            shadowView.clipPlanes = clipPlanes
+        }
 
         if clipPlanes.isEmpty {
             bubbleClipContainer.layer?.mask = nil
+            contourDarkRimLayer.isHidden = true
+            contourDarkRimLayer.path = nil
+            contourRimLayer.isHidden = true
+            contourRimLayer.path = nil
         } else {
             let r = circleDiameter * 0.5
-            clipMaskLayer.frame = CGRect(x: 0, y: 0, width: circleDiameter, height: circleDiameter)
-            clipMaskLayer.path = BubbleCohesionGeometry.makeBubbleContourPath(
+            let contourPath = BubbleCohesionGeometry.makeBubbleContourPath(
                 radius: r,
                 clipPlanes: clipPlanes,
                 center: CGPoint(x: r, y: r)
             )
+            clipMaskLayer.frame = CGRect(x: 0, y: 0, width: circleDiameter, height: circleDiameter)
+            clipMaskLayer.path = contourPath
             bubbleClipContainer.layer?.mask = clipMaskLayer
+            contourDarkRimLayer.frame = circleFrame
+            contourDarkRimLayer.path = contourPath
+            contourDarkRimLayer.isHidden = false
+            contourRimLayer.frame = circleFrame
+            contourRimLayer.path = contourPath
+            contourRimLayer.isHidden = false
         }
     }
 
-    /// Applies 120 Hz GPU `CATransform3D` deformation: subtle hover/drag lift
-    /// and crisp bounce wobble (~120 ms rebound).
-    func applyPhysicsDeformation(
-        adheredEdge: BubbleEdge?,
-        squish: CGFloat,
-        impactSquish: CGFloat,
-        impactAngle: CGFloat,
-        isDragging: Bool,
-        isHovered: Bool,
-        dt: CGFloat = 1.0 / 60.0
-    ) {
-        guard let stageLayer = stageView.layer else { return }
-        if reduceMotionEnabled {
-            if !CATransform3DEqualToTransform(lastAppliedTransform, CATransform3DIdentity) {
-                lastAppliedTransform = CATransform3DIdentity
-                stageLayer.transform = CATransform3DIdentity
+    private static func clipPlanesMeaningfullyChanged(_ a: [BubbleClipPlane], _ b: [BubbleClipPlane]) -> Bool {
+        guard a.count == b.count else { return true }
+        for (pa, pb) in zip(a, b) {
+            if abs(pa.distance - pb.distance) > 0.35
+                || abs(pa.normal.dx - pb.normal.dx) > 0.02
+                || abs(pa.normal.dy - pb.normal.dy) > 0.02 {
+                return true
             }
-            return
         }
+        return false
+    }
 
+    @discardableResult
+    func stepVisualScale(isDragging: Bool, isHovered: Bool, dt: CGFloat) -> CGFloat {
+        if reduceMotionEnabled {
+            lastAppliedScale = 1.0
+            return 1.0
+        }
         let targetLift: CGFloat = isDragging ? 1.042 : (isHovered ? 1.020 : 1.0)
         let clampedDt = min(max(dt, 0), 1.0 / 20.0)
         let liftBlend = 1.0 - exp(-22.0 * clampedDt)
@@ -862,10 +789,70 @@ final class BubbleItemView: NSView {
         if abs(targetLift - lastAppliedScale) < 0.0005 {
             lastAppliedScale = targetLift
         }
+        return lastAppliedScale
+    }
+
+    /// Applies 120 Hz GPU `CATransform3D` deformation: subtle hover/drag lift,
+    /// organic meniscus elongation, crisp bounce wobble (~120 ms rebound),
+    /// dynamic specular parallax, and live wall-contact meniscus glow.
+    func applyPhysicsDeformation(
+        adheredEdge: BubbleEdge?,
+        squish: CGFloat,
+        impactSquish: CGFloat,
+        impactAngle: CGFloat,
+        isDragging: Bool,
+        isHovered: Bool,
+        meniscusStretch: CGVector = .zero,
+        lightShift: CGVector = .zero,
+        stepScale: Bool = true,
+        dt: CGFloat = 1.0 / 60.0
+    ) {
+        guard let stageLayer = stageView.layer else { return }
+        if reduceMotionEnabled {
+            lastAppliedScale = 1.0
+            lastStretchVector = .zero
+            lastLightShift = .zero
+            dynamicSpecularLayer.opacity = 0
+            edgeContactGlowLayer.isHidden = true
+            if !CATransform3DEqualToTransform(lastAppliedTransform, CATransform3DIdentity) {
+                lastAppliedTransform = CATransform3DIdentity
+                stageLayer.transform = CATransform3DIdentity
+            }
+            return
+        }
+
+        let clampedDt = min(max(dt, 0), 1.0 / 20.0)
+        if stepScale {
+            _ = stepVisualScale(isDragging: isDragging, isHovered: isHovered, dt: clampedDt)
+        }
+
+        let stretchBlend = 1.0 - exp(-20.0 * clampedDt)
+        lastStretchVector.dx += (meniscusStretch.dx - lastStretchVector.dx) * stretchBlend
+        lastStretchVector.dy += (meniscusStretch.dy - lastStretchVector.dy) * stretchBlend
+        let stretchMag = hypot(lastStretchVector.dx, lastStretchVector.dy)
+        if stretchMag < 0.001 && hypot(meniscusStretch.dx, meniscusStretch.dy) < 0.001 {
+            lastStretchVector = .zero
+        }
+
+        let shiftBlend = 1.0 - exp(-16.0 * clampedDt)
+        let clampedTargetShift = CGVector(
+            dx: min(max(lightShift.dx, -1.0), 1.0),
+            dy: min(max(lightShift.dy, -1.0), 1.0)
+        )
+        lastLightShift.dx += (clampedTargetShift.dx - lastLightShift.dx) * shiftBlend
+        lastLightShift.dy += (clampedTargetShift.dy - lastLightShift.dy) * shiftBlend
+        let lightShiftMag = hypot(lastLightShift.dx, lastLightShift.dy)
+        if lightShiftMag < 0.002 && hypot(clampedTargetShift.dx, clampedTargetShift.dy) < 0.002 {
+            lastLightShift = .zero
+        }
+
+        updateDynamicSpecularLayer(isDragging: isDragging, isHovered: isHovered, shift: lastLightShift)
+        updateEdgeContactGlowLayer(adheredEdge: adheredEdge, squish: squish)
 
         let imp = min(max(impactSquish, 0), 1)
         if abs(lastAppliedScale - 1.0) < 0.0005
             && imp <= 0.005
+            && stretchMag <= 0.001
             && !isDragging
             && !isHovered {
             if !CATransform3DEqualToTransform(lastAppliedTransform, CATransform3DIdentity) {
@@ -886,6 +873,17 @@ final class BubbleItemView: NSView {
         transform = CATransform3DScale(transform, lastAppliedScale, lastAppliedScale, 1.0)
         transform = CATransform3DTranslate(transform, -centerAnchor.x, -centerAnchor.y, 0)
 
+        // Subtle liquid meniscus elongation toward stretched bridge
+        if stretchMag > 0.001 {
+            let sMag = min(stretchMag, 0.05)
+            let sAngle = atan2(lastStretchVector.dy, lastStretchVector.dx)
+            transform = CATransform3DTranslate(transform, centerAnchor.x, centerAnchor.y, 0)
+            transform = CATransform3DRotate(transform, sAngle, 0, 0, 1)
+            transform = CATransform3DScale(transform, 1.0 + sMag, 1.0 - sMag * 0.55, 1.0)
+            transform = CATransform3DRotate(transform, -sAngle, 0, 0, 1)
+            transform = CATransform3DTranslate(transform, -centerAnchor.x, -centerAnchor.y, 0)
+        }
+
         // Brisk, springy collision/border impact wobble around sphere center
         if imp > 0.005 {
             let impCompress = 1.0 - 0.095 * imp
@@ -901,5 +899,90 @@ final class BubbleItemView: NSView {
             lastAppliedTransform = transform
             stageLayer.transform = transform
         }
+    }
+
+    private func layoutInternalOpticalLayers(diameter: CGFloat) {
+        let glintSize = max(24.0, diameter * 0.36)
+        dynamicSpecularLayer.bounds = CGRect(x: 0, y: 0, width: glintSize, height: glintSize)
+        dynamicSpecularLayer.position = CGPoint(x: diameter * 0.34, y: diameter * 0.68)
+        edgeContactGlowLayer.frame = CGRect(x: 0, y: 0, width: diameter, height: diameter)
+    }
+
+    private func updateDynamicSpecularLayer(isDragging: Bool, isHovered: Bool, shift: CGVector) {
+        let maxShift = min(5.0, circleDiameter * 0.045)
+        dynamicSpecularLayer.position = CGPoint(
+            x: circleDiameter * 0.34 + shift.dx * maxShift,
+            y: circleDiameter * 0.68 + shift.dy * maxShift
+        )
+        let motionBoost = Float(min(1.0, hypot(shift.dx, shift.dy))) * 0.14
+        let targetOpacity: Float = isDragging ? 0.24 : (isHovered ? 0.17 : motionBoost)
+        dynamicSpecularLayer.opacity = targetOpacity
+    }
+
+    private func updateEdgeContactGlowLayer(adheredEdge: BubbleEdge?, squish: CGFloat) {
+        guard let edge = adheredEdge, squish > 0.08 else {
+            if !edgeContactGlowLayer.isHidden {
+                edgeContactGlowLayer.isHidden = true
+                edgeContactGlowLayer.opacity = 0
+            }
+            return
+        }
+        // Unflipped AppKit coordinates (+y up): 0=right, +pi/2=top, pi=left, -pi/2=bottom
+        let centerAngle: CGFloat = switch edge {
+        case .right: 0
+        case .top: .pi * 0.5
+        case .left: .pi
+        case .bottom: -.pi * 0.5
+        }
+        let r = max(1.0, circleDiameter * 0.5 - 1.5)
+        let center = CGPoint(x: circleDiameter * 0.5, y: circleDiameter * 0.5)
+        let arcSpan: CGFloat = 0.28
+        let arcPath = CGMutablePath()
+        arcPath.addArc(
+            center: center,
+            radius: r,
+            startAngle: centerAngle - arcSpan,
+            endAngle: centerAngle + arcSpan,
+            clockwise: false
+        )
+        edgeContactGlowLayer.path = arcPath
+        edgeContactGlowLayer.opacity = Float(min(max(squish, 0), 1)) * 0.62
+        edgeContactGlowLayer.isHidden = false
+    }
+
+    private static func makeSpecularHighlightImage() -> CGImage? {
+        let size = 64
+        var bytes = [UInt8](repeating: 0, count: size * size * 4)
+        let invHalf = 2.0 / Float(size)
+        for py in 0..<size {
+            let y = 1.0 - (Float(py) + 0.5) * invHalf
+            for px in 0..<size {
+                let x = (Float(px) + 0.5) * invHalf - 1.0
+                let dSq = x * x + y * y
+                if dSq >= 1.0 { continue }
+                let falloff = exp(-dSq * 4.2) * (1.0 - dSq)
+                let a = UInt8(min(max(falloff * 255.0, 0), 255))
+                let idx = (py * size + px) * 4
+                bytes[idx] = a
+                bytes[idx + 1] = a
+                bytes[idx + 2] = a
+                bytes[idx + 3] = a
+            }
+        }
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
+        return CGImage(
+            width: size,
+            height: size,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: size * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue).union(.byteOrder32Big),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
     }
 }

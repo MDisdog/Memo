@@ -39,11 +39,11 @@ enum BubblePhysicsTuning {
     /// Peak gravity acceleration in `pt/s²` at full tilt (`|gravity| == 1`).
     static let gravityAcceleration: CGFloat = 950.0
     /// Distance from `visibleFrame` within which gentle edge cohesion engages.
-    static let cohesionBand: CGFloat = 18.0
+    static let cohesionBand: CGFloat = 22.0
     /// Gap below which a bubble is considered adhered flush to the edge.
     static let adhesionDistance: CGFloat = 3.5
     /// Distance a dragged or struck bubble must move away from an edge to detach cleanly.
-    static let breakawayDistance: CGFloat = 28.0
+    static let breakawayDistance: CGFloat = 32.0
     /// Exponential pull rate (`1/s`) drawing a slowly resting bubble gently onto an edge.
     static let cohesionPullRate: CGFloat = 8.5
     /// Maximum normal speed (`pt/s`) at which a free bubble is captured by edge cohesion.
@@ -67,9 +67,9 @@ enum BubblePhysicsTuning {
     /// Maximum flick speed imparted on cursor release (`pt/s`).
     static let maxFlickSpeed: CGFloat = 3400.0
     /// Surface-to-surface gap within which gentle bubble-to-bubble cohesion engages.
-    static let bubbleCohesionBand: CGFloat = 16.0
+    static let bubbleCohesionBand: CGFloat = 20.0
     /// Surface separation required to detach cohered bubbles cleanly.
-    static let bubbleCohesionBreakaway: CGFloat = 26.0
+    static let bubbleCohesionBreakaway: CGFloat = 30.0
     /// Maximum relative approach speed (`pt/s`) captured by bubble-to-bubble cohesion.
     static let bubbleCohesionCaptureSpeed: CGFloat = 52.0
     /// Exponential pull rate (`1/s`) drawing slowly touching bubbles into meniscus contact.
@@ -584,7 +584,7 @@ struct BubblePhysicsWorld {
                 && $0.bounceCooldown <= 0
                 && $0.bubbleCollisionCooldown <= 0
                 && neighborSettled
-                && ($0.adheredEdge != nil || $0.squish < 0.02)
+                && ($0.adheredEdge != nil || ($0.squish < 0.02 && $0.edgeSquishes.values.allSatisfy { $0 < 0.02 }))
         }
         guard allSettled else { return false }
 
@@ -907,7 +907,6 @@ struct BubblePhysicsWorld {
         let band = BubblePhysicsTuning.cohesionBand
         let adhereThreshold = BubblePhysicsTuning.adhesionDistance
         let breakaway = BubblePhysicsTuning.breakawayDistance
-        let pullRate = BubblePhysicsTuning.cohesionPullRate
 
         for idx in bodies.indices {
             var body = bodies[idx]
@@ -922,33 +921,55 @@ struct BubblePhysicsWorld {
                 edgeGaps.first { $0.0 == edge }?.1 ?? .infinity
             }
 
-            // Dragged bubble: follow cursor directly, easing subtle meniscus kiss until breakaway
+            // Dragged bubble: follow cursor directly, smoothly easing meniscus squish & snap-off recoil
             if body.isDragging {
+                let prevEdgeSquishes = body.edgeSquishes
+                let prevSquish = body.squish
+                let dragBand = band * 0.85
+
                 if let currentEdge = body.adheredEdge {
                     let currentGap = gap(for: currentEdge)
                     if currentGap > breakaway {
                         body.adheredEdge = nil
                         body.squish = 0
+                        if prevSquish > 0.12 {
+                            let inward = currentEdge.inwardNormal
+                            body.impactSquish = max(body.impactSquish, min(0.28, prevSquish * 0.24))
+                            body.impactAngle = atan2(inward.dy, inward.dx)
+                        }
                     } else {
-                        body.squish = max(0, 1.0 - max(0, currentGap) / breakaway)
+                        let t = min(max(1.0 - max(0, currentGap) / breakaway, 0), 1)
+                        let target = Self.smoothstep(0, 1, pow(t, 0.78))
+                        let blend = 1.0 - exp(-24.0 * dt)
+                        body.squish += (target - body.squish) * blend
                     }
-                } else if let nearest = edgeGaps.min(by: { $0.1 < $1.1 }), nearest.1 <= adhereThreshold {
-                    body.adheredEdge = nearest.0
-                    body.squish = 0.85
-                } else if let nearest = edgeGaps.min(by: { $0.1 < $1.1 }), nearest.1 <= 10.0 {
-                    body.squish = max(0, (10.0 - nearest.1) / 16.0)
+                } else if let nearest = edgeGaps.min(by: { $0.1 < $1.1 }), nearest.1 <= dragBand {
+                    if nearest.1 <= adhereThreshold {
+                        body.adheredEdge = nearest.0
+                    }
+                    let t = min(max(1.0 - max(0, nearest.1) / dragBand, 0), 1)
+                    let target = Self.smoothstep(0, 1, t) * (nearest.1 <= adhereThreshold ? 0.95 : 0.78)
+                    let blend = 1.0 - exp(-22.0 * dt)
+                    body.squish += (target - body.squish) * blend
                 } else {
-                    body.squish = 0
+                    body.squish *= exp(-22.0 * dt)
+                    if body.squish < 0.005 { body.squish = 0 }
                 }
+
                 var nextEdgeSquishes: [BubbleEdge: CGFloat] = [:]
                 for (edge, edgeGap) in edgeGaps {
+                    let prevVal = prevEdgeSquishes[edge] ?? 0
                     if edge == body.adheredEdge {
                         if body.squish >= 0.01 { nextEdgeSquishes[edge] = body.squish }
-                    } else if edgeGap <= adhereThreshold {
-                        nextEdgeSquishes[edge] = 0.85
-                    } else if edgeGap <= 10.0 {
-                        let s = max(0, (10.0 - edgeGap) / 16.0)
-                        if s >= 0.01 { nextEdgeSquishes[edge] = s }
+                    } else if edgeGap <= dragBand {
+                        let t = min(max(1.0 - max(0, edgeGap) / dragBand, 0), 1)
+                        let target = Self.smoothstep(0, 1, t) * (edgeGap <= adhereThreshold ? 0.92 : 0.72)
+                        let blend = 1.0 - exp(-22.0 * dt)
+                        let updated = prevVal + (target - prevVal) * blend
+                        if updated >= 0.01 { nextEdgeSquishes[edge] = updated }
+                    } else if prevVal > 0.01 {
+                        let decayed = prevVal * exp(-22.0 * dt)
+                        if decayed >= 0.01 { nextEdgeSquishes[edge] = decayed }
                     }
                 }
                 body.edgeSquishes = nextEdgeSquishes
@@ -1001,6 +1022,7 @@ struct BubblePhysicsWorld {
             // Do not capture fast-moving/rebounding bubbles — only softly kiss slowly resting bubbles
             if body.adheredEdge == nil && abs(inwardSpeed) > BubblePhysicsTuning.cohesionCaptureSpeed {
                 body.squish *= exp(-18.0 * dt)
+                if body.squish < 0.008 { body.squish = 0 }
                 for edgeKey in Array(body.edgeSquishes.keys) {
                     let decayed = (body.edgeSquishes[edgeKey] ?? 0) * exp(-18.0 * dt)
                     body.edgeSquishes[edgeKey] = decayed >= 0.008 ? decayed : nil
@@ -1013,6 +1035,7 @@ struct BubblePhysicsWorld {
                 if gravityAlongInward > 0.22 {
                     body.adheredEdge = nil
                     body.squish *= exp(-18.0 * dt)
+                    if body.squish < 0.008 { body.squish = 0 }
                     for edgeKey in Array(body.edgeSquishes.keys) {
                         let decayed = (body.edgeSquishes[edgeKey] ?? 0) * exp(-18.0 * dt)
                         body.edgeSquishes[edgeKey] = decayed >= 0.008 ? decayed : nil
@@ -1022,17 +1045,40 @@ struct BubblePhysicsWorld {
                 }
             }
 
-            // Gentle surface-tension attraction toward the screen edge
+            // C1-continuous surface-tension attraction toward the screen edge (zero cliff at band edge)
             let clampedGap = max(0, min(nearest.1, band))
-            let pullFraction = 1.0 - exp(-pullRate * dt)
-            let stepPull = min(clampedGap, clampedGap * pullFraction + (clampedGap > 0.15 ? 0.16 : clampedGap))
-            body.position.x += outwardN.dx * stepPull
-            body.position.y += outwardN.dy * stepPull
+            let u = 1.0 - (clampedGap / band)
+            let envelope = Self.smoothstep(0, 1, u)
+            let gapTaper = min(clampedGap / 6.0, 1.0)
+            let targetApproachSpeed = 72.0 * envelope * gapTaper
+            var remainingGap = clampedGap
 
-            // Absorb tiny normal velocity so it settles smoothly
-            let normalVel = body.velocity.dx * inwardN.dx + body.velocity.dy * inwardN.dy
-            body.velocity.dx -= normalVel * inwardN.dx
-            body.velocity.dy -= normalVel * inwardN.dy
+            if settings.physicsEnabled {
+                let targetInwardVel = -targetApproachSpeed
+                let velBlend = 1.0 - exp(-(3.5 + 14.5 * envelope) * dt)
+                let newInwardVel = inwardSpeed + (targetInwardVel - inwardSpeed) * velBlend
+                let deltaInward = newInwardVel - inwardSpeed
+                body.velocity.dx += inwardN.dx * deltaInward
+                body.velocity.dy += inwardN.dy * deltaInward
+
+                if clampedGap < 0.8 {
+                    let seat = clampedGap * (1.0 - exp(-16.0 * dt))
+                    body.position.x += outwardN.dx * seat
+                    body.position.y += outwardN.dy * seat
+                    remainingGap = max(0, clampedGap - seat)
+                }
+            } else {
+                let stepPull = min(
+                    clampedGap,
+                    targetApproachSpeed * dt + (clampedGap < 0.5 ? clampedGap * (1.0 - exp(-16.0 * dt)) : 0)
+                )
+                body.position.x += outwardN.dx * stepPull
+                body.position.y += outwardN.dy * stepPull
+                remainingGap = max(0, clampedGap - stepPull)
+                let normalVel = body.velocity.dx * inwardN.dx + body.velocity.dy * inwardN.dy
+                body.velocity.dx -= normalVel * inwardN.dx
+                body.velocity.dy -= normalVel * inwardN.dy
+            }
 
             // Smooth droplet glide parallel to the edge
             let tangent = CGVector(dx: -inwardN.dy, dy: inwardN.dx)
@@ -1041,17 +1087,17 @@ struct BubblePhysicsWorld {
             body.velocity.dx += tangent.dx * (dampedTangentVel - tangentVel)
             body.velocity.dy += tangent.dy * (dampedTangentVel - tangentVel)
 
-            let remainingGap = max(0, clampedGap - stepPull)
             if remainingGap <= adhereThreshold {
                 body.adheredEdge = edge
                 if remainingGap < 0.35 && body.speed < BubblePhysicsTuning.sleepSpeed {
                     body.velocity = .zero
                 }
-                let blend = 1.0 - exp(-18.0 * dt)
+                let blend = 1.0 - exp(-16.0 * dt)
                 body.squish += (1.0 - body.squish) * blend
             } else {
-                let proximity = 1.0 - (remainingGap / band)
-                body.squish = max(body.squish * exp(-12.0 * dt), proximity * 0.5)
+                let targetSquish = Self.smoothstep(0, 1, 1.0 - remainingGap / band) * 0.65
+                let blend = 1.0 - exp(-14.0 * dt)
+                body.squish += (targetSquish - body.squish) * blend
             }
 
             // Populate multi-edge meniscus map (picks closer horizontal & closer vertical edge for corners)
@@ -1071,15 +1117,40 @@ struct BubblePhysicsWorld {
                     && (gravity.dx * candInward.dx + gravity.dy * candInward.dy) > 0.22
                 if !gravityPullsAway && candGap <= band && (prevVal > 0.01 || abs(candInwardVel) <= BubblePhysicsTuning.cohesionCaptureSpeed) {
                     let cGap = max(0, min(candGap, band))
-                    let cPull = min(cGap, cGap * pullFraction + (cGap > 0.15 ? 0.16 : cGap))
-                    body.position.x += candOutward.dx * cPull
-                    body.position.y += candOutward.dy * cPull
-                    let cNormVel = body.velocity.dx * candInward.dx + body.velocity.dy * candInward.dy
-                    body.velocity.dx -= cNormVel * candInward.dx
-                    body.velocity.dy -= cNormVel * candInward.dy
-                    let cRem = max(0, cGap - cPull)
-                    let target: CGFloat = cRem <= adhereThreshold ? 1.0 : (1.0 - cRem / band) * 0.5
-                    let blend = 1.0 - exp(-18.0 * dt)
+                    let cU = 1.0 - (cGap / band)
+                    let cEnvelope = Self.smoothstep(0, 1, cU)
+                    let cTargetApproach = 72.0 * cEnvelope * min(cGap / 6.0, 1.0)
+                    var cRem = cGap
+
+                    if settings.physicsEnabled {
+                        let cVelBlend = 1.0 - exp(-(3.5 + 14.5 * cEnvelope) * dt)
+                        let cNewVel = candInwardVel + (-cTargetApproach - candInwardVel) * cVelBlend
+                        let cDelta = cNewVel - candInwardVel
+                        body.velocity.dx += candInward.dx * cDelta
+                        body.velocity.dy += candInward.dy * cDelta
+                        if cGap < 0.8 {
+                            let cSeat = cGap * (1.0 - exp(-16.0 * dt))
+                            body.position.x += candOutward.dx * cSeat
+                            body.position.y += candOutward.dy * cSeat
+                            cRem = max(0, cGap - cSeat)
+                        }
+                    } else {
+                        let cPull = min(
+                            cGap,
+                            cTargetApproach * dt + (cGap < 0.5 ? cGap * (1.0 - exp(-16.0 * dt)) : 0)
+                        )
+                        body.position.x += candOutward.dx * cPull
+                        body.position.y += candOutward.dy * cPull
+                        cRem = max(0, cGap - cPull)
+                        let cNormVel = body.velocity.dx * candInward.dx + body.velocity.dy * candInward.dy
+                        body.velocity.dx -= cNormVel * candInward.dx
+                        body.velocity.dy -= cNormVel * candInward.dy
+                    }
+
+                    let target: CGFloat = cRem <= adhereThreshold
+                        ? 1.0
+                        : Self.smoothstep(0, 1, 1.0 - cRem / band) * 0.65
+                    let blend = 1.0 - exp(-16.0 * dt)
                     let updated = prevVal + (target - prevVal) * blend
                     if updated >= 0.01 {
                         nextEdgeSquishes[candEdge] = updated
@@ -1113,7 +1184,6 @@ struct BubblePhysicsWorld {
         let band = BubblePhysicsTuning.bubbleCohesionBand
         let breakaway = BubblePhysicsTuning.bubbleCohesionBreakaway
         let captureSpeed = BubblePhysicsTuning.bubbleCohesionCaptureSpeed
-        let pullRate = BubblePhysicsTuning.bubbleCohesionPullRate
 
         for i in 0..<(bodies.count - 1) {
             for j in (i + 1)..<bodies.count {
@@ -1128,9 +1198,7 @@ struct BubblePhysicsWorld {
                 let dist = hypot(dx, dy)
                 let minDist = a.radius + b.radius
                 let gap = dist - minDist
-                if gap > breakaway {
-                    continue
-                }
+                let prevStrength = max(prevStrengths[i][b.id] ?? 0, prevStrengths[j][a.id] ?? 0)
 
                 let normal: CGVector
                 if dist > 1e-4 {
@@ -1143,47 +1211,95 @@ struct BubblePhysicsWorld {
 
                 // Relative normal velocity (> 0 separating, < 0 approaching)
                 let relVn = (b.velocity.dx - a.velocity.dx) * normal.dx + (b.velocity.dy - a.velocity.dy) * normal.dy
-                let prevStrength = max(prevStrengths[i][b.id] ?? 0, prevStrengths[j][a.id] ?? 0)
+
+                func applySnapRecoilIfNeeded() {
+                    guard prevStrength > 0.15 else { return }
+                    let recoil = min(0.24, prevStrength * 0.22)
+                    let axis = atan2(normal.dy, normal.dx)
+                    if recoil > a.impactSquish {
+                        a.impactSquish = recoil
+                        a.impactAngle = axis
+                    }
+                    if recoil > b.impactSquish {
+                        b.impactSquish = recoil
+                        b.impactAngle = axis
+                    }
+                    bodies[i] = a
+                    bodies[j] = b
+                }
+
+                if gap > breakaway {
+                    applySnapRecoilIfNeeded()
+                    continue
+                }
 
                 if prevStrength <= 0.01 {
                     if gap > band { continue }
                     if abs(relVn) > captureSpeed && !(gap <= 2.5 && relVn < 25.0) { continue }
                 } else if relVn > BubblePhysicsTuning.breakawaySpeed {
+                    applySnapRecoilIfNeeded()
                     continue
                 }
 
                 var remainingGap = max(0, gap)
-                if settings.physicsEnabled && !a.isDragging && !b.isDragging {
+                if settings.physicsEnabled {
                     let invA = a.inverseMass
                     let invB = b.inverseMass
                     let invSum = invA + invB
-                    if invSum > 0 && remainingGap > 0.05 {
-                        let pullFraction = 1.0 - exp(-pullRate * dt)
-                        let stepPull = min(remainingGap, remainingGap * pullFraction + (remainingGap > 0.15 ? 0.08 : remainingGap))
-                        a.position.x += normal.dx * stepPull * (invA / invSum)
-                        a.position.y += normal.dy * stepPull * (invA / invSum)
-                        b.position.x -= normal.dx * stepPull * (invB / invSum)
-                        b.position.y -= normal.dy * stepPull * (invB / invSum)
-                        remainingGap = max(0, remainingGap - stepPull)
-                    }
 
-                    if invSum > 0 && remainingGap < 2.0 && abs(relVn) < 35.0 {
-                        let damp = 1.0 - exp(-14.0 * dt)
-                        let impulseMag = relVn * damp
-                        a.velocity.dx += normal.dx * impulseMag * (invA / invSum)
-                        a.velocity.dy += normal.dy * impulseMag * (invA / invSum)
-                        b.velocity.dx -= normal.dx * impulseMag * (invB / invSum)
-                        b.velocity.dy -= normal.dy * impulseMag * (invB / invSum)
+                    if !a.isDragging && !b.isDragging && invSum > 0 {
+                        let clampedGap = max(0, min(gap, breakaway))
+                        let activeBand = prevStrength > 0.01 ? breakaway : band
+                        let u = min(max(1.0 - clampedGap / activeBand, 0), 1)
+                        let envelope = Self.smoothstep(0, 1, u)
+                        let targetClosingSpeed = 68.0 * envelope * min(clampedGap / 6.0, 1.0)
+                        let targetRelVn = -targetClosingSpeed
+                        let velBlend = 1.0 - exp(-(4.0 + 14.0 * envelope) * dt)
+                        let deltaVn = (targetRelVn - relVn) * velBlend
+
+                        a.velocity.dx -= normal.dx * deltaVn * (invA / invSum)
+                        a.velocity.dy -= normal.dy * deltaVn * (invA / invSum)
+                        b.velocity.dx += normal.dx * deltaVn * (invB / invSum)
+                        b.velocity.dy += normal.dy * deltaVn * (invB / invSum)
+
+                        if remainingGap > 0.05 && remainingGap < 0.8 {
+                            let seat = remainingGap * (1.0 - exp(-16.0 * dt))
+                            a.position.x += normal.dx * seat * (invA / invSum)
+                            a.position.y += normal.dy * seat * (invA / invSum)
+                            b.position.x -= normal.dx * seat * (invB / invSum)
+                            b.position.y -= normal.dy * seat * (invB / invSum)
+                            remainingGap = max(0, remainingGap - seat)
+                        }
+
+                        if remainingGap < 0.35 && abs(relVn + deltaVn) < BubblePhysicsTuning.sleepSpeed {
+                            let postRelVn = (b.velocity.dx - a.velocity.dx) * normal.dx + (b.velocity.dy - a.velocity.dy) * normal.dy
+                            a.velocity.dx += normal.dx * postRelVn * (invA / invSum)
+                            a.velocity.dy += normal.dy * postRelVn * (invA / invSum)
+                            b.velocity.dx -= normal.dx * postRelVn * (invB / invSum)
+                            b.velocity.dy -= normal.dy * postRelVn * (invB / invSum)
+                        }
+                    } else if a.isDragging != b.isDragging && prevStrength > 0.05 && gap > 0.5 && gap < breakaway {
+                        // Gentle elastic meniscus tug onto the free bubble before bridge pinches off
+                        let stretchFrac = min(max(gap / breakaway, 0), 1)
+                        let tugBell = sin(.pi * stretchFrac)
+                        let tugAccel = 180.0 * prevStrength * tugBell
+                        if a.isDragging {
+                            b.velocity.dx -= normal.dx * tugAccel * dt
+                            b.velocity.dy -= normal.dy * tugAccel * dt
+                        } else {
+                            a.velocity.dx += normal.dx * tugAccel * dt
+                            a.velocity.dy += normal.dy * tugAccel * dt
+                        }
                     }
                 }
 
                 let targetStrength: CGFloat
-                if remainingGap <= 2.5 {
-                    targetStrength = 1.0
-                } else if prevStrength > 0.01 {
-                    targetStrength = max(0, 1.0 - (remainingGap - 2.5) / max(breakaway - 2.5, 0.001))
+                if prevStrength > 0.01 {
+                    let u = min(max(1.0 - max(0, remainingGap) / breakaway, 0), 1)
+                    targetStrength = Self.smoothstep(0, 1, pow(u, 0.72))
                 } else {
-                    targetStrength = max(0, 1.0 - remainingGap / band) * 0.72
+                    let u = min(max(1.0 - max(0, remainingGap) / band, 0), 1)
+                    targetStrength = Self.smoothstep(0, 1, u)
                 }
 
                 let blend = 1.0 - exp(-18.0 * dt)
@@ -1213,6 +1329,9 @@ struct BubblePhysicsWorld {
                             partnerRadius: a.radius
                         )
                     )
+                    bodies[i] = a
+                    bodies[j] = b
+                } else {
                     bodies[i] = a
                     bodies[j] = b
                 }
@@ -1320,6 +1439,13 @@ struct BubblePhysicsWorld {
             }
         }
         return false
+    }
+
+    private static func smoothstep(_ edge0: CGFloat, _ edge1: CGFloat, _ x: CGFloat) -> CGFloat {
+        let span = edge1 - edge0
+        guard abs(span) > 1e-6 else { return x >= edge1 ? 1 : 0 }
+        let t = min(max((x - edge0) / span, 0), 1)
+        return t * t * (3.0 - 2.0 * t)
     }
 
     private static func clampVector(_ v: CGVector, maxMagnitude: CGFloat) -> CGVector {

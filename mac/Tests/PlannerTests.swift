@@ -1108,6 +1108,108 @@ struct PlannerTests {
         check(!contourPath.isEmpty && contourPath.boundingBox.width <= cornerLayout.radius * 2.0 + 0.5,
               "makeBubbleContourPath generates a bounded closed contour path for multi-contact flattening")
 
+        // Cohesion C1 smoothness at edge band boundary: no abrupt 1-frame snap jump.
+        var edgeSmoothWorld = BubblePhysicsWorld(bodies: [
+            bubble("edgeSmooth", x: screen.maxX - 40 - (BubblePhysicsTuning.cohesionBand - 0.5), y: 400, radius: 40)
+        ])
+        let edgeStartX = edgeSmoothWorld.body(id: "edgeSmooth")!.position.x
+        edgeSmoothWorld.step(dt: 1.0 / 60.0, bounds: screen, settings: cohesionSettings, gravity: noGravity)
+        let edgeDeltaX = abs(edgeSmoothWorld.body(id: "edgeSmooth")!.position.x - edgeStartX)
+        check(edgeDeltaX < 1.5,
+              "edge cohesion enters band smoothly without a sudden snap jump (dx=\(edgeDeltaX))")
+
+        // Pair cohesion C1 smoothness at pair band boundary.
+        var pairSmoothWorld = BubblePhysicsWorld(bodies: [
+            bubble("psA", x: 500, y: 400, radius: 40),
+            bubble("psB", x: 500 + 80 + (BubblePhysicsTuning.bubbleCohesionBand - 0.5), y: 400, radius: 40)
+        ])
+        let psStartDist = pairSmoothWorld.body(id: "psB")!.position.x - pairSmoothWorld.body(id: "psA")!.position.x
+        pairSmoothWorld.step(dt: 1.0 / 60.0, bounds: screen, settings: cohesionSettings, gravity: noGravity)
+        let psEndDist = pairSmoothWorld.body(id: "psB")!.position.x - pairSmoothWorld.body(id: "psA")!.position.x
+        check(abs(psStartDist - psEndDist) < 1.5,
+              "pair cohesion enters band smoothly without an abrupt jump")
+
+        // Dragged edge squish ramps smoothly and imparts gentle recoil on breakaway.
+        var dragSmoothWorld = BubblePhysicsWorld(bodies: [
+            bubble("dragEdge", x: screen.maxX - 40 - 14, y: 400, radius: 40)
+        ])
+        dragSmoothWorld.beginDrag(id: "dragEdge", at: dragSmoothWorld.body(id: "dragEdge")!.position, time: 0)
+        dragSmoothWorld.drag(id: "dragEdge", to: CGPoint(x: screen.maxX - 40 - 1, y: 400), time: 0.016)
+        dragSmoothWorld.step(dt: 1.0 / 60.0, bounds: screen, settings: cohesionSettings, gravity: noGravity)
+        let sqStep1 = dragSmoothWorld.body(id: "dragEdge")!.squish
+        for i in 2...12 {
+            dragSmoothWorld.step(dt: 1.0 / 60.0, bounds: screen, settings: cohesionSettings, gravity: noGravity)
+            _ = i
+        }
+        let sqSettled = dragSmoothWorld.body(id: "dragEdge")!.squish
+        check(sqStep1 > 0.05 && sqStep1 < 0.7 && sqSettled > sqStep1,
+              "dragged edge squish eases smoothly instead of jumping instantaneously (step1=\(sqStep1), settled=\(sqSettled))")
+        dragSmoothWorld.drag(id: "dragEdge", to: CGPoint(x: screen.maxX - 40 - 60, y: 400), time: 0.25)
+        dragSmoothWorld.step(dt: 1.0 / 60.0, bounds: screen, settings: cohesionSettings, gravity: noGravity)
+        let postBreak = dragSmoothWorld.body(id: "dragEdge")!
+        check(postBreak.adheredEdge == nil && postBreak.squish == 0 && postBreak.impactSquish > 0.05,
+              "pulling dragged bubble past breakaway zeroes squish and triggers gentle snap-back wobble")
+
+        // BubbleCohesionGeometry continuity across visual gap == 0 and visualScalesByID scaling.
+        let contContactA = BubbleBody(
+            id: "cA",
+            position: CGPoint(x: 400, y: 400),
+            radius: 40,
+            neighborContacts: [
+                BubbleNeighborContact(partnerID: "cB", normal: CGVector(dx: 1, dy: 0), gap: 0.3, strength: 0.25, partnerRadius: 40)
+            ]
+        )
+        let contContactBJustGap = BubbleBody(
+            id: "cB",
+            position: CGPoint(x: 480.3, y: 400),
+            radius: 40,
+            neighborContacts: [
+                BubbleNeighborContact(partnerID: "cA", normal: CGVector(dx: -1, dy: 0), gap: 0.3, strength: 0.25, partnerRadius: 40)
+            ]
+        )
+        let contContactBJustTouch = BubbleBody(
+            id: "cB",
+            position: CGPoint(x: 480.1, y: 400),
+            radius: 40,
+            neighborContacts: [
+                BubbleNeighborContact(partnerID: "cA", normal: CGVector(dx: -1, dy: 0), gap: 0.1, strength: 0.25, partnerRadius: 40)
+            ]
+        )
+        let layoutJustGap = BubbleCohesionGeometry.computeLayout(
+            bodies: [contContactA, contContactBJustGap],
+            bounds: screen,
+            cohesionEnabled: true
+        )
+        let layoutJustTouch = BubbleCohesionGeometry.computeLayout(
+            bodies: [contContactA, contContactBJustTouch],
+            bounds: screen,
+            cohesionEnabled: true
+        )
+        let gapPair = layoutJustGap.pairMenisci.first!
+        let touchPair = layoutJustTouch.pairMenisci.first!
+        check(gapPair.contactBlend == 0 && touchPair.contactBlend < 0.05 && abs(touchPair.chordHalfWidth - gapPair.chordHalfWidth) < 5.0,
+              "BubbleCohesionGeometry transitions continuously across gap=0 without chord jumps")
+
+        let scaledLayout = BubbleCohesionGeometry.computeLayout(
+            bodies: [
+                BubbleBody(id: "sA", position: CGPoint(x: 400, y: 400), radius: 40,
+                           neighborContacts: [BubbleNeighborContact(partnerID: "sB", normal: CGVector(dx: 1, dy: 0), gap: 0, strength: 1.0, partnerRadius: 40)]),
+                BubbleBody(id: "sB", position: CGPoint(x: 480, y: 400), radius: 40,
+                           neighborContacts: [BubbleNeighborContact(partnerID: "sA", normal: CGVector(dx: -1, dy: 0), gap: 0, strength: 1.0, partnerRadius: 40)])
+            ],
+            visualScalesByID: ["sA": 1.042, "sB": 1.0],
+            bounds: screen,
+            cohesionEnabled: true
+        )
+        check((scaledLayout.pairMenisci.first?.radiusA ?? 0) > 41.5,
+              "BubbleCohesionGeometry incorporates live visualScalesByID into meniscus radii")
+
+        // Smooth-min contour rounds flattening corners smoothly while remaining flush at contact center.
+        let singlePlane = BubbleClipPlane(normal: CGVector(dx: 1, dy: 0), distance: 34, laplaceSag: 0, chordHalfWidth: 21)
+        let smoothPath = BubbleCohesionGeometry.makeBubbleContourPath(radius: 40, clipPlanes: [singlePlane], center: .zero)
+        check(!smoothPath.isEmpty && smoothPath.boundingBox.maxX <= 34.5 && smoothPath.boundingBox.width <= 80.5,
+              "smooth-min contour stays flush against flattening plane within circle bounds")
+
         // WoodenStickModel: top-left rest pose, hit testing, quick-tap cancel, long-press pierce, manual aim, and miss return.
         var stick = WoodenStickModel()
         stick.syncIdlePose(bounds: screen)
@@ -1366,6 +1468,64 @@ struct PlannerTests {
         check(snapped.x == StickyLayoutGeometry.edgeMargin,
               "snappedOrigin snaps cleanly to screen edge margin within threshold")
 
+        // StickyLayoutGeometry.magneticSnappedOrigin: hysteresis + neighbor proximity filtering.
+        let magEngage = StickyLayoutGeometry.magneticSnappedOrigin(
+            proposedOrigin: CGPoint(x: StickyLayoutGeometry.edgeMargin + 6, y: 300),
+            size: CGSize(width: 232, height: 196),
+            bounds: screenBounds,
+            otherFrames: [],
+            activeSnapX: nil,
+            activeSnapY: nil
+        )
+        check(magEngage.origin.x == StickyLayoutGeometry.edgeMargin && magEngage.snappedX == StickyLayoutGeometry.edgeMargin,
+              "magneticSnappedOrigin engages within engageThreshold")
+
+        let magHold = StickyLayoutGeometry.magneticSnappedOrigin(
+            proposedOrigin: CGPoint(x: StickyLayoutGeometry.edgeMargin + 11, y: 300),
+            size: CGSize(width: 232, height: 196),
+            bounds: screenBounds,
+            otherFrames: [],
+            activeSnapX: StickyLayoutGeometry.edgeMargin,
+            activeSnapY: nil
+        )
+        check(magHold.origin.x == StickyLayoutGeometry.edgeMargin && magHold.snappedX == StickyLayoutGeometry.edgeMargin,
+              "magneticSnappedOrigin holds snap with hysteresis inside releaseThreshold")
+
+        let magRelease = StickyLayoutGeometry.magneticSnappedOrigin(
+            proposedOrigin: CGPoint(x: StickyLayoutGeometry.edgeMargin + 15, y: 300),
+            size: CGSize(width: 232, height: 196),
+            bounds: screenBounds,
+            otherFrames: [],
+            activeSnapX: StickyLayoutGeometry.edgeMargin,
+            activeSnapY: nil
+        )
+        check(magRelease.snappedX == nil && magRelease.origin.x == StickyLayoutGeometry.edgeMargin + 15,
+              "magneticSnappedOrigin releases cleanly past releaseThreshold")
+
+        let farSticky = CGRect(x: 600, y: 720, width: 200, height: 160)
+        let nearSticky = CGRect(x: 360, y: 200, width: 200, height: 160)
+        let magIgnoredFar = StickyLayoutGeometry.magneticSnappedOrigin(
+            proposedOrigin: CGPoint(x: 604, y: 200),
+            size: CGSize(width: 200, height: 160),
+            bounds: screenBounds,
+            otherFrames: [farSticky],
+            activeSnapX: nil,
+            activeSnapY: nil
+        )
+        check(magIgnoredFar.snappedX == nil && magIgnoredFar.origin.x == 604,
+              "magneticSnappedOrigin ignores faraway stickies beyond neighborProximity")
+
+        let magSnappedNear = StickyLayoutGeometry.magneticSnappedOrigin(
+            proposedOrigin: CGPoint(x: 364, y: 204),
+            size: CGSize(width: 200, height: 160),
+            bounds: screenBounds,
+            otherFrames: [nearSticky],
+            activeSnapX: nil,
+            activeSnapY: nil
+        )
+        check(magSnappedNear.snappedX == 360 && magSnappedNear.snappedY == 200,
+              "magneticSnappedOrigin snaps to nearby stickies within neighborProximity")
+
         // StickyLayoutGeometry.resizedFrame: dragging down increases height, dragging up shrinks, dragging right widens, top-left stays anchored.
         let resizeStart = CGRect(x: 400, y: 400, width: 240, height: 200)
         let draggedDown = StickyLayoutGeometry.resizedFrame(
@@ -1544,6 +1704,73 @@ struct PlannerTests {
         try? FileManager.default.removeItem(at: shaTempURL)
         check(validSHA, "verifySHA256 accepts matching archive digest")
         check(!badSHA, "verifySHA256 rejects mismatched archive digest")
+
+        // MARK: BubbleOpticsRenderer — 3D liquid-glass sphere synthesis & caching
+        check(BubbleOpticsSpec.bucketedPixelSize(diameter: 74, scale: 2.0) == 160,
+              "bucketedPixelSize quantizes small Retina bubbles into the 160 px bucket")
+        check(BubbleOpticsSpec.bucketedPixelSize(diameter: 120, scale: 2.0) == 288,
+              "bucketedPixelSize quantizes standard Retina bubbles into the 288 px bucket")
+        check(BubbleOpticsSpec.bucketedPixelSize(diameter: 300, scale: 2.0) == 448,
+              "bucketedPixelSize caps large bubbles at the 448 px bucket")
+
+        let clearOpticsSpec = BubbleOpticsSpec(
+            diameter: 104,
+            displayScale: 1.0,
+            colorHex: "#ffffff",
+            opacity: 0.20,
+            isHighlighted: false,
+            reduceTransparency: false
+        )
+        check(clearOpticsSpec.colorHex == "#FFFFFF",
+              "BubbleOpticsSpec normalizes hex color for cache deduplication")
+
+        let clearSize = clearOpticsSpec.pixelSize
+        let clearBuf = BubbleOpticsRenderer.renderBuffer(for: clearOpticsSpec)
+        check(clearBuf.count == clearSize * clearSize * 4,
+              "renderBuffer returns exact RGBA8 byte count")
+
+        let topLeftCorner = (clearBuf[0], clearBuf[1], clearBuf[2], clearBuf[3])
+        check(topLeftCorner == (0, 0, 0, 0),
+              "pixels outside the sphere silhouette are strictly transparent")
+
+        var premultValid = true
+        for pxIdx in stride(from: 0, to: clearBuf.count, by: 4) {
+            let a = clearBuf[pxIdx + 3]
+            if clearBuf[pxIdx] > a || clearBuf[pxIdx + 1] > a || clearBuf[pxIdx + 2] > a {
+                premultValid = false
+                break
+            }
+        }
+        check(premultValid, "every rendered pixel obeys premultiplied alpha invariant (RGB <= A)")
+
+        func pixelAlpha(_ buf: [UInt8], size: Int, u: Double, v: Double) -> UInt8 {
+            let px = min(max(Int(((u + 1.0) * 0.5 * Double(size)).rounded(.down)), 0), size - 1)
+            let py = min(max(Int(((1.0 - v) * 0.5 * Double(size)).rounded(.down)), 0), size - 1)
+            return buf[(py * size + px) * 4 + 3]
+        }
+
+        let centerAlpha = pixelAlpha(clearBuf, size: clearSize, u: 0.0, v: 0.0)
+        let limbAlpha = pixelAlpha(clearBuf, size: clearSize, u: 0.61, v: -0.76)
+        check(centerAlpha < 45 && limbAlpha > centerAlpha * 2,
+              "Liquid Clear sphere keeps center crystal-clear while concentrating Fresnel/caustic energy near the limb")
+
+        let highSpec = BubbleOpticsSpec(
+            diameter: 104,
+            displayScale: 1.0,
+            colorHex: "#5AC8FA",
+            opacity: 0.25,
+            isHighlighted: false,
+            reduceTransparency: true
+        )
+        let highBuf = BubbleOpticsRenderer.renderBuffer(for: highSpec)
+        let reduceCenterAlpha = pixelAlpha(highBuf, size: highSpec.pixelSize, u: 0.0, v: 0.0)
+        check(reduceCenterAlpha >= 220,
+              "reduceTransparency mode renders a high-opacity sculptural sphere")
+
+        let img1 = BubbleOpticsRenderer.image(for: clearOpticsSpec)
+        let img2 = BubbleOpticsRenderer.image(for: clearOpticsSpec)
+        check(img1 != nil && img1 === img2,
+              "BubbleOpticsRenderer caches synthesized CGImages by normalized BubbleOpticsSpec")
 
         print("\n\(passed)/\(passed + failed) checks passed")
         if failed > 0 { exit(1) }

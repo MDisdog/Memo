@@ -10,7 +10,7 @@ final class StickyNoteViewModel: ObservableObject {
     @Published var noteState: StickyNoteState
     @Published var draftNotes: String
     @Published var isEditingNotes: Bool = false
-    @Published var isInteracting: Bool = false
+    var isInteracting: Bool = false
 
     var onDragStart: (() -> Void)?
     var onDragDelta: ((CGSize) -> Void)?
@@ -60,9 +60,16 @@ struct StickyVisualEffectView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
-        nsView.material = .hudWindow
-        nsView.state = .active
-        nsView.appearance = NSAppearance(named: isLightBackground ? .aqua : .darkAqua)
+        if nsView.material != .hudWindow {
+            nsView.material = .hudWindow
+        }
+        if nsView.state != .active {
+            nsView.state = .active
+        }
+        let desiredAppearanceName: NSAppearance.Name = isLightBackground ? .aqua : .darkAqua
+        if nsView.appearance?.name != desiredAppearanceName {
+            nsView.appearance = NSAppearance(named: desiredAppearanceName)
+        }
     }
 }
 
@@ -190,6 +197,8 @@ private final class KeyRequestingStickyTextView: NSTextView {
 
 struct StickyDragInteractionView: NSViewRepresentable {
     let isLocked: Bool
+    var showHandCursor: Bool = true
+    var allowDoubleClick: Bool = true
     let onDragStart: () -> Void
     let onDragDelta: (CGSize) -> Void
     let onDragEnd: () -> Void
@@ -208,6 +217,8 @@ struct StickyDragInteractionView: NSViewRepresentable {
 
     private func updateHandlers(on view: StickyDragNSView) {
         view.isLocked = isLocked
+        view.showHandCursor = showHandCursor
+        view.allowDoubleClick = allowDoubleClick
         view.onDragStart = onDragStart
         view.onDragDelta = onDragDelta
         view.onDragEnd = onDragEnd
@@ -218,6 +229,8 @@ struct StickyDragInteractionView: NSViewRepresentable {
 
 final class StickyDragNSView: NSView {
     var isLocked = false
+    var showHandCursor = true
+    var allowDoubleClick = true
     var onDragStart: (() -> Void)?
     var onDragDelta: ((CGSize) -> Void)?
     var onDragEnd: (() -> Void)?
@@ -248,19 +261,19 @@ final class StickyDragNSView: NSView {
     }
 
     override func cursorUpdate(with event: NSEvent) {
-        if isLocked {
-            NSCursor.arrow.set()
-        } else {
+        if !isLocked && showHandCursor {
             NSCursor.openHand.set()
+        } else {
+            NSCursor.arrow.set()
         }
     }
 
     override func mouseEntered(with event: NSEvent) {
-        if !isLocked { NSCursor.openHand.set() }
+        if !isLocked && showHandCursor { NSCursor.openHand.set() }
     }
 
     override func mouseExited(with event: NSEvent) {
-        NSCursor.arrow.set()
+        if showHandCursor { NSCursor.arrow.set() }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -268,7 +281,7 @@ final class StickyDragNSView: NSView {
             onContextMenu?(event)
             return
         }
-        if event.clickCount == 2 {
+        if allowDoubleClick && event.clickCount == 2 {
             onDoubleClick?()
             return
         }
@@ -295,7 +308,11 @@ final class StickyDragNSView: NSView {
                 self.onDragDelta?(delta)
             case .leftMouseUp:
                 self.dragStartScreenPoint = nil
-                NSCursor.openHand.set()
+                if self.showHandCursor {
+                    NSCursor.openHand.set()
+                } else {
+                    NSCursor.arrow.set()
+                }
                 self.onDragEnd?()
                 self.didDrag = false
                 stop.pointee = true
@@ -318,7 +335,11 @@ final class StickyDragNSView: NSView {
     override func mouseUp(with event: NSEvent) {
         guard dragStartScreenPoint != nil else { return }
         dragStartScreenPoint = nil
-        NSCursor.openHand.set()
+        if showHandCursor {
+            NSCursor.openHand.set()
+        } else {
+            NSCursor.arrow.set()
+        }
         onDragEnd?()
         didDrag = false
     }
@@ -650,6 +671,19 @@ struct StickyNoteCardView: View {
 
                 if appearance.ruledLinesEnabled && !noteState.isCollapsed {
                     ruledLinesOverlay
+                }
+
+                if !isPreview, let viewModel {
+                    StickyDragInteractionView(
+                        isLocked: viewModel.noteState.isLocked,
+                        showHandCursor: false,
+                        allowDoubleClick: false,
+                        onDragStart: { viewModel.onDragStart?() },
+                        onDragDelta: { viewModel.onDragDelta?($0) },
+                        onDragEnd: { viewModel.onDragEnd?() },
+                        onDoubleClick: {},
+                        onContextMenu: { viewModel.onContextMenu?($0) }
+                    )
                 }
 
                 VStack(alignment: .leading, spacing: 0) {

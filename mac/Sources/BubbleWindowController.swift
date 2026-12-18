@@ -146,8 +146,8 @@ final class BubbleStageView: NSView {
 
 // MARK: - Desktop Bubble Window & Simulation Controller
 
-/// Manages ONE full-desktop transparent `BubbleStagePanel` hosting all pinned bubbles inside
-/// a batched `NSGlassEffectContainerView` (macOS 26.0+), driven by a 60–120 Hz `CADisplayLink`
+/// Manages ONE full-desktop transparent `BubbleStagePanel` hosting all pinned bubbles
+/// rendered as physically shaded optical spheres, driven by a 60–120 Hz `CADisplayLink`
 /// and Box2D v3.1.1 with zero WindowServer IPC during motion and dynamic click-through.
 @MainActor
 final class BubbleDesktopController: NSObject, ObservableObject {
@@ -467,12 +467,20 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         let colorsByID = Dictionary(
             uniqueKeysWithValues: pinned.map { ($0.id, $0.bubbleHex(fallback: settings.defaultColorHex)) }
         )
+        let visualScalesByID = itemViews.mapValues(\.currentVisualScale)
         let layout = BubbleCohesionGeometry.computeLayout(
             bodies: world.bodies,
             colorsByID: colorsByID,
+            visualScalesByID: visualScalesByID,
             bounds: bounds,
             cohesionEnabled: settings.edgeCohesionEnabled
         )
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for (id, item) in itemViews {
+            item.applyCohesionContour(clipPlanes: layout.bubblesByID[id]?.clipPlanes ?? [])
+        }
+        CATransaction.commit()
         updateCohesionAndStickOverlays(
             stage: stage,
             bounds: bounds,
@@ -632,13 +640,21 @@ final class BubbleDesktopController: NSObject, ObservableObject {
                 lastPushedContents[entry.id] = contentState
                 item.applyContent(state: renderState)
             }
+            let cursorPt: CGPoint? = (isHovered || body.isDragging) ? cursorLocationProvider() : nil
+            let shift = Self.lightShiftVector(
+                for: body,
+                isHovered: isHovered,
+                cursor: cursorPt,
+                gravity: tiltProvider.liveGravityVector
+            )
             item.applyPhysicsDeformation(
                 adheredEdge: body.adheredEdge,
                 squish: body.squish,
                 impactSquish: body.impactSquish,
                 impactAngle: body.impactAngle,
                 isDragging: body.isDragging,
-                isHovered: isHovered
+                isHovered: isHovered,
+                lightShift: shift
             )
         }
     }
@@ -836,6 +852,18 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         let stageOrigin = stageFrame(for: bounds).origin
         let gravity = tiltProvider.liveGravityVector
 
+        // Sample freshest cursor position right before stepping physics so drag + meniscus stay frame-locked
+        if let dragID = activeDragID, let dragBody = world.body(id: dragID), dragBody.isDragging {
+            let cursor = cursorLocationProvider()
+            let rawCenter = CGPoint(
+                x: cursor.x + dragGrabOffset.width,
+                y: cursor.y + dragGrabOffset.height
+            )
+            let clampedCenter = clampCenter(rawCenter, radius: dragBody.radius, bounds: bounds)
+            dragAccumulatedTravel += hypot(clampedCenter.x - dragBody.position.x, clampedCenter.y - dragBody.position.y)
+            world.drag(id: dragID, to: clampedCenter, time: CACurrentMediaTime())
+        }
+
         if !world.bodies.isEmpty {
             physicsAccumulator = min(physicsAccumulator + frameDt, Self.fixedPhysicsDt * 4.0)
             while physicsAccumulator >= Self.fixedPhysicsDt {
@@ -854,9 +882,10 @@ final class BubbleDesktopController: NSObject, ObservableObject {
 
         var renderCenters: [String: CGPoint] = [:]
         var colorsByID: [String: String] = [:]
+        var visualScalesByID: [String: CGFloat] = [:]
         let entryByID = Dictionary(uniqueKeysWithValues: store.entries.map { ($0.id, $0) })
 
-        for (id, _) in itemViews {
+        for (id, item) in itemViews {
             guard let body = world.body(id: id) else { continue }
             let renderCenter: CGPoint
             if body.isDragging || isSettlingIdle {
@@ -871,18 +900,26 @@ final class BubbleDesktopController: NSObject, ObservableObject {
             }
             renderCenters[id] = renderCenter
             colorsByID[id] = entryByID[id]?.bubbleHex(fallback: settings.defaultColorHex) ?? settings.defaultColorHex
+            visualScalesByID[id] = item.stepVisualScale(
+                isDragging: body.isDragging,
+                isHovered: hoveredID == id,
+                dt: CGFloat(frameDt)
+            )
         }
 
         let cohesionLayout = BubbleCohesionGeometry.computeLayout(
             bodies: world.bodies,
             renderCenters: renderCenters,
             colorsByID: colorsByID,
+            visualScalesByID: visualScalesByID,
             bounds: bounds,
             cohesionEnabled: settings.edgeCohesionEnabled
         )
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+
+        let activeCursor: CGPoint? = (activeDragID != nil || hoveredID != nil) ? cursorLocationProvider() : nil
 
         for (id, item) in itemViews {
             guard let body = world.body(id: id) else { continue }
@@ -899,6 +936,16 @@ final class BubbleDesktopController: NSObject, ObservableObject {
                 item.setFrameOrigin(expectedOrigin)
             }
 
+            let isHovered = (hoveredID == id)
+            let shift = isSettlingIdle && !isHovered && !body.isDragging
+                ? .zero
+                : Self.lightShiftVector(
+                    for: body,
+                    isHovered: isHovered,
+                    cursor: (isHovered || body.isDragging) ? activeCursor : nil,
+                    gravity: gravity
+                )
+
             item.applyCohesionContour(clipPlanes: visualLayout?.clipPlanes ?? [])
             item.applyPhysicsDeformation(
                 adheredEdge: body.adheredEdge,
@@ -906,7 +953,10 @@ final class BubbleDesktopController: NSObject, ObservableObject {
                 impactSquish: body.impactSquish,
                 impactAngle: body.impactAngle,
                 isDragging: body.isDragging,
-                isHovered: hoveredID == id,
+                isHovered: isHovered,
+                meniscusStretch: visualLayout?.stretchVector ?? .zero,
+                lightShift: shift,
+                stepScale: false,
                 dt: CGFloat(frameDt)
             )
         }
@@ -1019,7 +1069,7 @@ final class BubbleDesktopController: NSObject, ObservableObject {
             cohesionView.glassOpacity = settings.opacity
             cohesionView.popBursts = popBursts
             cohesionView.reduceTransparency = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-            cohesionView.needsDisplay = true
+            cohesionView.invalidateChangedRegions()
         }
 
         updateStickOverlay(stage: stage, bounds: bounds, stageOrigin: stageOrigin)
@@ -1132,8 +1182,9 @@ final class BubbleDesktopController: NSObject, ObservableObject {
 
         world.drag(id: entryID, to: clampedCenter, time: CACurrentMediaTime())
 
-        // Zero-latency in-window GPU positioning (no WindowServer IPC!)
-        if let item = itemViews[entryID] {
+        // Keep frame updates atomic with cohesion contours inside the VSync displayLink loop;
+        // only fall back to direct positioning when no loop is active (e.g. headless unit tests).
+        if displayLink == nil && fallbackTimer == nil, let item = itemViews[entryID] {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             item.frame.origin = itemOrigin(center: clampedCenter, diameter: body.radius * 2, stageOrigin: stageOrigin)
@@ -1448,6 +1499,32 @@ final class BubbleDesktopController: NSObject, ObservableObject {
     private static func persistCenters(_ centers: [String: CGPoint]) {
         let serialized = centers.mapValues { [Double($0.x), Double($0.y)] }
         UserDefaults.standard.set(serialized, forKey: savedPositionsDefaultsKey)
+    }
+
+    private static func lightShiftVector(
+        for body: BubbleBody,
+        isHovered: Bool,
+        cursor: CGPoint?,
+        gravity: CGVector
+    ) -> CGVector {
+        var dx: CGFloat = 0
+        var dy: CGFloat = 0
+        if (isHovered || body.isDragging), let cursor {
+            let r = max(body.radius, 1.0)
+            dx += min(max((cursor.x - body.position.x) / r, -1.0), 1.0) * 0.62
+            dy += min(max((cursor.y - body.position.y) / r, -1.0), 1.0) * 0.62
+        }
+        let speed = hypot(body.velocity.dx, body.velocity.dy)
+        if speed > 4.0 || isHovered || body.isDragging {
+            dx += body.velocity.dx / 560.0 + gravity.dx * 0.24
+            dy += body.velocity.dy / 560.0 + gravity.dy * 0.24
+        }
+        let mag = hypot(dx, dy)
+        if mag > 1.0 {
+            dx /= mag
+            dy /= mag
+        }
+        return CGVector(dx: dx, dy: dy)
     }
 
     private static func makeSwatchIcon(hex: String) -> NSImage {

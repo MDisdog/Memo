@@ -823,6 +823,130 @@ enum StickyLayoutGeometry {
         return clampedFrame(proposed, in: bounds, isCollapsed: collapse)
     }
 
+    struct StickyMagneticSnapResult: Equatable {
+        var origin: CGPoint
+        var snappedX: CGFloat?
+        var snappedY: CGFloat?
+    }
+
+    /// Proximity-filtered magnetic snapping with hysteresis so nearby edges & neighboring
+    /// stickies gently engage without catching across the screen or jittering at thresholds.
+    static func magneticSnappedOrigin(
+        proposedOrigin: CGPoint,
+        size: CGSize,
+        bounds: CGRect,
+        otherFrames: [CGRect],
+        activeSnapX: CGFloat?,
+        activeSnapY: CGFloat?,
+        engageThreshold: CGFloat = 9.0,
+        releaseThreshold: CGFloat = 13.0,
+        neighborProximity: CGFloat = 140.0
+    ) -> StickyMagneticSnapResult {
+        var xTargets: [CGFloat] = [
+            bounds.minX + edgeMargin,
+            bounds.maxX - edgeMargin - size.width
+        ]
+        for other in otherFrames {
+            let verticallyClose = (proposedOrigin.y + size.height >= other.minY - neighborProximity)
+                && (proposedOrigin.y <= other.maxY + neighborProximity)
+            guard verticallyClose else { continue }
+            xTargets.append(other.minX)
+            xTargets.append(other.maxX - size.width)
+            xTargets.append(other.maxX + 12.0)
+            xTargets.append(other.minX - 12.0 - size.width)
+        }
+
+        var yTargets: [CGFloat] = [
+            bounds.minY + edgeMargin,
+            bounds.maxY - edgeMargin - size.height
+        ]
+        for other in otherFrames {
+            let horizontallyClose = (proposedOrigin.x + size.width >= other.minX - neighborProximity)
+                && (proposedOrigin.x <= other.maxX + neighborProximity)
+            guard horizontallyClose else { continue }
+            yTargets.append(other.minY)
+            yTargets.append(other.maxY - size.height)
+            yTargets.append(other.maxY + 12.0)
+            yTargets.append(other.minY - 12.0 - size.height)
+        }
+
+        let minX = bounds.minX
+        let maxX = max(minX, bounds.maxX - size.width)
+        let minY = bounds.minY
+        let maxY = max(minY, bounds.maxY - size.height)
+
+        let resX = resolveSnapAxis(
+            proposed: proposedOrigin.x,
+            targets: xTargets,
+            activeSnap: activeSnapX,
+            engageThreshold: engageThreshold,
+            releaseThreshold: releaseThreshold,
+            minCoord: minX,
+            maxCoord: maxX
+        )
+        let resY = resolveSnapAxis(
+            proposed: proposedOrigin.y,
+            targets: yTargets,
+            activeSnap: activeSnapY,
+            engageThreshold: engageThreshold,
+            releaseThreshold: releaseThreshold,
+            minCoord: minY,
+            maxCoord: maxY
+        )
+
+        return StickyMagneticSnapResult(
+            origin: CGPoint(x: resX.coord, y: resY.coord),
+            snappedX: resX.snapped,
+            snappedY: resY.snapped
+        )
+    }
+
+    private static func resolveSnapAxis(
+        proposed: CGFloat,
+        targets: [CGFloat],
+        activeSnap: CGFloat?,
+        engageThreshold: CGFloat,
+        releaseThreshold: CGFloat,
+        minCoord: CGFloat,
+        maxCoord: CGFloat
+    ) -> (coord: CGFloat, snapped: CGFloat?) {
+        var nearestTarget = proposed
+        var nearestDist = engageThreshold + 1.0
+        for rawTarget in targets {
+            let clampedTarget = min(max(rawTarget, minCoord), maxCoord)
+            let d = abs(proposed - clampedTarget)
+            if d < nearestDist {
+                nearestDist = d
+                nearestTarget = clampedTarget
+            }
+        }
+
+        var chosen = proposed
+        var nextSnap: CGFloat? = nil
+
+        if let active = activeSnap {
+            let clampedActive = min(max(active, minCoord), maxCoord)
+            let activeDist = abs(proposed - clampedActive)
+            if activeDist <= releaseThreshold {
+                if nearestDist < engageThreshold && nearestDist + 0.5 < activeDist {
+                    chosen = nearestTarget
+                    nextSnap = nearestTarget
+                } else {
+                    chosen = clampedActive
+                    nextSnap = clampedActive
+                }
+            } else if nearestDist <= engageThreshold {
+                chosen = nearestTarget
+                nextSnap = nearestTarget
+            }
+        } else if nearestDist <= engageThreshold {
+            chosen = nearestTarget
+            nextSnap = nearestTarget
+        }
+
+        return (min(max(chosen, minCoord), maxCoord), nextSnap)
+    }
+
     static func snappedOrigin(
         proposedOrigin: CGPoint,
         size: CGSize,

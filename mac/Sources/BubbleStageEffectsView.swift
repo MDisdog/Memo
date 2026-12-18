@@ -13,6 +13,8 @@ final class BubbleCohesionOverlayView: NSView {
     var popBursts: [BubblePopBurst] = []
     var reduceTransparency: Bool = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
 
+    private var lastDirtyRect: CGRect = .null
+
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
@@ -28,6 +30,58 @@ final class BubbleCohesionOverlayView: NSView {
 
     private func toStage(_ pt: CGPoint) -> CGPoint {
         CGPoint(x: pt.x - stageOrigin.x, y: pt.y - stageOrigin.y)
+    }
+
+    /// Invalidates only the padded bounding union of active menisci, pop bursts, and the previous dirty rect.
+    func invalidateChangedRegions() {
+        var nextRect = CGRect.null
+        let pad: CGFloat = 48.0
+
+        for edge in layout.edgeMenisci where edge.strength > 0.02 {
+            let wPt = toStage(edge.wallPoint)
+            let cPt = toStage(edge.visualCenter)
+            let extent = edge.chordHalfWidth + min(max(edge.radius * 0.35, 16.0), 40.0) + pad
+            let r = CGRect(
+                x: min(wPt.x, cPt.x) - extent,
+                y: min(wPt.y, cPt.y) - extent,
+                width: abs(wPt.x - cPt.x) + extent * 2.0,
+                height: abs(wPt.y - cPt.y) + extent * 2.0
+            )
+            nextRect = nextRect.union(r)
+        }
+
+        for pair in layout.pairMenisci where pair.strength > 0.02 {
+            let mid = toStage(pair.midpoint)
+            let span = max(pair.chordHalfWidth, min(pair.radiusA, pair.radiusB) * 0.5) + pair.gap * 0.5 + pad
+            let r = CGRect(
+                x: mid.x - span,
+                y: mid.y - span,
+                width: span * 2.0,
+                height: span * 2.0
+            )
+            nextRect = nextRect.union(r)
+        }
+
+        for burst in popBursts {
+            let c = toStage(burst.center)
+            let span = burst.radius * 1.85 + pad
+            let r = CGRect(x: c.x - span, y: c.y - span, width: span * 2.0, height: span * 2.0)
+            nextRect = nextRect.union(r)
+        }
+
+        let unionRect = lastDirtyRect.union(nextRect).intersection(bounds)
+        lastDirtyRect = nextRect.intersection(bounds)
+
+        if !unionRect.isNull && !unionRect.isEmpty {
+            setNeedsDisplay(unionRect)
+        }
+    }
+
+    private static func smoothstep(_ edge0: CGFloat, _ edge1: CGFloat, _ x: CGFloat) -> CGFloat {
+        let span = edge1 - edge0
+        guard abs(span) > 1e-6 else { return x >= edge1 ? 1 : 0 }
+        let t = min(max((x - edge0) / span, 0), 1)
+        return t * t * (3.0 - 2.0 * t)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -52,12 +106,14 @@ final class BubbleCohesionOverlayView: NSView {
         }
     }
 
-    // MARK: Screen-Edge Meniscus Drawing
+    // MARK: Unified Screen-Edge Meniscus Drawing
 
     private func drawEdgeMeniscus(_ edge: EdgeMeniscusGeometry, in cg: CGContext) {
-        let strength = min(max(edge.strength, 0), 1)
-        guard strength > 0.02 else { return }
+        let rawStrength = min(max(edge.strength, 0), 1)
+        guard rawStrength > 0.02 else { return }
 
+        let s = Self.smoothstep(0, 1, rawStrength)
+        let contactBlend = min(max(edge.contactBlend, 0), 1)
         let c = toStage(edge.visualCenter)
         let wPt = toStage(edge.wallPoint)
         let r = edge.radius
@@ -67,145 +123,210 @@ final class BubbleCohesionOverlayView: NSView {
             ? NSColor(srgbRed: 0.78, green: 0.90, blue: 1.0, alpha: 1.0)
             : BubbleColor.nsColor(edge.colorHex)
 
-        if edge.wallDistance < r - 0.25 {
-            let w = edge.chordHalfWidth
+        let baseAngle = atan2(n.dy, n.dx)
+        let w = edge.chordHalfWidth
+        let baseTheta: CGFloat = (edge.wallDistance < r && w > 0.1)
+            ? atan2(w, max(edge.wallDistance, 0.001))
+            : 0
+        let theta = min(baseTheta + edge.filletArc, .pi * 0.45)
+
+        let cosT = cos(theta)
+        let sinT = sin(theta)
+        let aPos = CGPoint(
+            x: c.x + (n.dx * cosT + t.dx * sinT) * r,
+            y: c.y + (n.dy * cosT + t.dy * sinT) * r
+        )
+        let aNeg = CGPoint(
+            x: c.x + (n.dx * cosT - t.dx * sinT) * r,
+            y: c.y + (n.dy * cosT - t.dy * sinT) * r
+        )
+
+        let gapOut = max(0, edge.wallDistance - r)
+        let flare = min(max(r * 0.24, 10.0), 28.0)
+            * (0.35 + 0.65 * s)
+            * (1.0 - 0.35 * min(gapOut / 30.0, 1.0))
+        let wallHalfSpan = w + flare
+        let fPos = CGPoint(x: wPt.x + t.dx * wallHalfSpan, y: wPt.y + t.dy * wallHalfSpan)
+        let fNeg = CGPoint(x: wPt.x - t.dx * wallHalfSpan, y: wPt.y - t.dy * wallHalfSpan)
+
+        // Exact C1 circle tangent vectors pointing toward the wall
+        let tanAPos = CGVector(dx: n.dx * sinT - t.dx * cosT, dy: n.dy * sinT - t.dy * cosT)
+        let tanANeg = CGVector(dx: n.dx * sinT + t.dx * cosT, dy: n.dy * sinT + t.dy * cosT)
+
+        let dWallA = max(edge.wallDistance - r * cosT, 1.5)
+        let span = hypot(fPos.x - aPos.x, fPos.y - aPos.y)
+        let waistFloor = w > 0.5 ? w * 0.72 : max(2.2, r * 0.10 * s)
+        let maxHForWall = dWallA * 0.78 / max(sinT, 0.15)
+        let maxHForWaist = max(1.5, (r * sinT - waistFloor) / max(cosT, 0.22))
+        let h1 = min(span * 0.44, min(maxHForWall, maxHForWaist))
+        let h2 = min(span * 0.46, max(flare * 0.72, 4.0))
+
+        let c1Pos = CGPoint(x: aPos.x + tanAPos.dx * h1, y: aPos.y + tanAPos.dy * h1)
+        let c2Pos = CGPoint(x: fPos.x - t.dx * h2, y: fPos.y - t.dy * h2)
+        let c1Neg = CGPoint(x: aNeg.x + tanANeg.dx * h1, y: aNeg.y + tanANeg.dy * h1)
+        let c2Neg = CGPoint(x: fNeg.x + t.dx * h2, y: fNeg.y + t.dy * h2)
+
+        // 1. Exterior liquid meniscus fill (bounded strictly by bubble perimeter so interior stays crystal clear)
+        let glassAlphaScale: CGFloat = reduceTransparency ? 0.55 : 1.0
+        let fillColors = [
+            NSColor.white.withAlphaComponent(0.24 * s * glassAlphaScale).cgColor,
+            tintNS.withAlphaComponent(0.14 * s * glassAlphaScale).cgColor,
+            NSColor.clear.cgColor
+        ] as CFArray
+
+        if contactBlend > 0.01 && w > 0.25 {
             let jPos = CGPoint(x: wPt.x + t.dx * w, y: wPt.y + t.dy * w)
             let jNeg = CGPoint(x: wPt.x - t.dx * w, y: wPt.y - t.dy * w)
 
-            let flare = min(max(r * 0.26, 11.0), 32.0) * (0.40 + 0.60 * strength)
-            let fPos = CGPoint(x: jPos.x + t.dx * flare, y: jPos.y + t.dy * flare)
-            let fNeg = CGPoint(x: jNeg.x - t.dx * flare, y: jNeg.y - t.dy * flare)
-
-            let baseTheta = atan2(w, max(edge.wallDistance, 0.0))
-            let arcDelta: CGFloat = min(0.32, 0.14 + 0.16 * strength)
-            let thetaA = min(baseTheta + arcDelta, .pi * 0.48)
-            let cosA = cos(thetaA)
-            let sinA = sin(thetaA)
-            let aPos = CGPoint(
-                x: c.x + (n.dx * cosA + t.dx * sinA) * r,
-                y: c.y + (n.dy * cosA + t.dy * sinA) * r
+            let pocketPos = CGMutablePath()
+            pocketPos.move(to: aPos)
+            pocketPos.addCurve(to: fPos, control1: c1Pos, control2: c2Pos)
+            pocketPos.addLine(to: jPos)
+            pocketPos.addArc(
+                center: c,
+                radius: r,
+                startAngle: baseAngle + baseTheta,
+                endAngle: baseAngle + theta,
+                clockwise: false
             )
-            let aNeg = CGPoint(
-                x: c.x + (n.dx * cosA - t.dx * sinA) * r,
-                y: c.y + (n.dy * cosA - t.dy * sinA) * r
+            pocketPos.closeSubpath()
+
+            let pocketNeg = CGMutablePath()
+            pocketNeg.move(to: aNeg)
+            pocketNeg.addCurve(to: fNeg, control1: c1Neg, control2: c2Neg)
+            pocketNeg.addLine(to: jNeg)
+            pocketNeg.addArc(
+                center: c,
+                radius: r,
+                startAngle: baseAngle - baseTheta,
+                endAngle: baseAngle - theta,
+                clockwise: true
             )
+            pocketNeg.closeSubpath()
 
-            // Meniscus fillet wedge fills
-            for (aEnd, jEnd, fEnd) in [(aPos, jPos, fPos), (aNeg, jNeg, fNeg)] {
-                let wedge = CGMutablePath()
-                wedge.move(to: aEnd)
-                wedge.addQuadCurve(to: fEnd, control: jEnd)
-                wedge.addLine(to: jEnd)
-                wedge.closeSubpath()
-
+            for (pocket, centerPt) in [(pocketPos, jPos), (pocketNeg, jNeg)] {
                 cg.saveGState()
-                cg.addPath(wedge)
+                cg.addPath(pocket)
                 cg.clip()
                 if let grad = CGGradient(
                     colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                    colors: [
-                        NSColor.white.withAlphaComponent(0.38 * strength).cgColor,
-                        tintNS.withAlphaComponent(0.20 * strength).cgColor,
-                        NSColor.clear.cgColor
-                    ] as CFArray,
-                    locations: [0.0, 0.45, 1.0]
+                    colors: fillColors,
+                    locations: [0.0, 0.48, 1.0]
                 ) {
                     cg.drawRadialGradient(
                         grad,
-                        startCenter: jEnd,
+                        startCenter: centerPt,
                         startRadius: 0,
-                        endCenter: jEnd,
-                        endRadius: max(flare, 12.0),
+                        endCenter: centerPt,
+                        endRadius: max(flare * 1.1, 14.0),
                         options: [.drawsAfterEndLocation]
                     )
                 }
                 cg.restoreGState()
             }
-
-            // Soft wide caustic glow along wall seam & fillets
-            let fullCurve = CGMutablePath()
-            fullCurve.move(to: fNeg)
-            fullCurve.addQuadCurve(to: aNeg, control: jNeg)
-            fullCurve.move(to: jNeg)
-            fullCurve.addLine(to: jPos)
-            fullCurve.move(to: aPos)
-            fullCurve.addQuadCurve(to: fPos, control: jPos)
+        } else {
+            let bridge = CGMutablePath()
+            bridge.move(to: aPos)
+            bridge.addCurve(to: fPos, control1: c1Pos, control2: c2Pos)
+            bridge.addLine(to: fNeg)
+            bridge.addCurve(to: aNeg, control1: c2Neg, control2: c1Neg)
+            bridge.addArc(
+                center: c,
+                radius: r,
+                startAngle: baseAngle - theta,
+                endAngle: baseAngle + theta,
+                clockwise: false
+            )
+            bridge.closeSubpath()
 
             cg.saveGState()
-            cg.setLineCap(.round)
-            cg.setLineJoin(.round)
-            cg.addPath(fullCurve)
-            cg.setStrokeColor(tintNS.withAlphaComponent((reduceTransparency ? 0.16 : 0.28) * strength).cgColor)
-            cg.setLineWidth(6.5)
-            cg.strokePath()
-
-            cg.addPath(fullCurve)
-            cg.setStrokeColor(NSColor.white.withAlphaComponent(0.45 * strength).cgColor)
-            cg.setLineWidth(2.8)
-            cg.strokePath()
-
-            // Crisp specular wall filament
-            let crispSeam = CGMutablePath()
-            crispSeam.move(to: CGPoint(x: jNeg.x - t.dx * flare * 0.55, y: jNeg.y - t.dy * flare * 0.55))
-            crispSeam.addLine(to: CGPoint(x: jPos.x + t.dx * flare * 0.55, y: jPos.y + t.dy * flare * 0.55))
-            cg.addPath(crispSeam)
-            cg.setStrokeColor(NSColor.white.withAlphaComponent(0.88 * strength).cgColor)
-            cg.setLineWidth(1.35)
-            cg.strokePath()
-
-            // Plateau junction corner hotspots
-            for corner in [jNeg, jPos] {
-                drawHotspot(at: corner, radius: 7.0 * (0.5 + 0.5 * strength), intensity: 0.72 * strength, in: cg)
+            cg.addPath(bridge)
+            cg.clip()
+            if let grad = CGGradient(
+                colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                colors: fillColors,
+                locations: [0.0, 0.55, 1.0]
+            ) {
+                cg.drawRadialGradient(
+                    grad,
+                    startCenter: wPt,
+                    startRadius: 0,
+                    endCenter: wPt,
+                    endRadius: max(wallHalfSpan, gapOut + 14.0),
+                    options: [.drawsAfterEndLocation]
+                )
             }
             cg.restoreGState()
-        } else {
-            // Stretching hourglass liquid neck when pulling slightly off the wall
-            let bridgeW = max(4.0, edge.chordHalfWidth)
-            let wallSpread = bridgeW * 1.18
-            let neckSpan = max(edge.wallDistance - r * 0.92, 2.0)
-            let bubbleAttach = CGPoint(x: c.x + n.dx * (r * 0.94), y: c.y + n.dy * (r * 0.94))
-            let midNeck = CGPoint(x: (bubbleAttach.x + wPt.x) * 0.5, y: (bubbleAttach.y + wPt.y) * 0.5)
-            let waist = bridgeW * 0.42
-
-            let aPos = CGPoint(x: bubbleAttach.x + t.dx * bridgeW, y: bubbleAttach.y + t.dy * bridgeW)
-            let aNeg = CGPoint(x: bubbleAttach.x - t.dx * bridgeW, y: bubbleAttach.y - t.dy * bridgeW)
-            let fPos = CGPoint(x: wPt.x + t.dx * wallSpread, y: wPt.y + t.dy * wallSpread)
-            let fNeg = CGPoint(x: wPt.x - t.dx * wallSpread, y: wPt.y - t.dy * wallSpread)
-            let ctrlPos = CGPoint(x: midNeck.x + t.dx * waist, y: midNeck.y + t.dy * waist)
-            let ctrlNeg = CGPoint(x: midNeck.x - t.dx * waist, y: midNeck.y - t.dy * waist)
-
-            let neckPath = CGMutablePath()
-            neckPath.move(to: aPos)
-            neckPath.addQuadCurve(to: fPos, control: ctrlPos)
-            neckPath.addLine(to: fNeg)
-            neckPath.addQuadCurve(to: aNeg, control: ctrlNeg)
-            neckPath.closeSubpath()
-
-            cg.saveGState()
-            cg.addPath(neckPath)
-            cg.setFillColor(tintNS.withAlphaComponent(0.18 * strength).cgColor)
-            cg.fillPath()
-
-            let neckEdges = CGMutablePath()
-            neckEdges.move(to: aPos)
-            neckEdges.addQuadCurve(to: fPos, control: ctrlPos)
-            neckEdges.move(to: aNeg)
-            neckEdges.addQuadCurve(to: fNeg, control: ctrlNeg)
-            cg.addPath(neckEdges)
-            cg.setLineCap(.round)
-            cg.setStrokeColor(NSColor.white.withAlphaComponent(0.65 * strength).cgColor)
-            cg.setLineWidth(1.25)
-            cg.strokePath()
-            _ = neckSpan
-            cg.restoreGState()
         }
+
+        // 2. Concave meniscus specular rims with subtle refraction shadow
+        let meniscusCurves = CGMutablePath()
+        meniscusCurves.move(to: aPos)
+        meniscusCurves.addCurve(to: fPos, control1: c1Pos, control2: c2Pos)
+        meniscusCurves.move(to: aNeg)
+        meniscusCurves.addCurve(to: fNeg, control1: c1Neg, control2: c2Neg)
+
+        cg.saveGState()
+        cg.setLineCap(.round)
+        cg.setLineJoin(.round)
+
+        // Subtle dark micro-refraction backing so glass stays crisp on bright wallpapers
+        cg.addPath(meniscusCurves)
+        cg.setStrokeColor(NSColor(srgbRed: 0.04, green: 0.07, blue: 0.14, alpha: 0.09 * s).cgColor)
+        cg.setLineWidth(2.2)
+        cg.strokePath()
+
+        // Delicate soap-film iridescent bloom
+        let iridEdgeColor = BubbleColor.isClear(edge.colorHex)
+            ? NSColor(srgbRed: 0.72, green: 0.90, blue: 1.0, alpha: (reduceTransparency ? 0.14 : 0.24) * s)
+            : tintNS.withAlphaComponent((reduceTransparency ? 0.14 : 0.22) * s)
+        cg.addPath(meniscusCurves)
+        cg.setStrokeColor(iridEdgeColor.cgColor)
+        cg.setLineWidth(4.0)
+        cg.strokePath()
+
+        // Crisp specular rim highlight
+        cg.addPath(meniscusCurves)
+        cg.setStrokeColor(NSColor.white.withAlphaComponent(0.76 * s).cgColor)
+        cg.setLineWidth(1.15)
+        cg.strokePath()
+
+        // 3. Smoothly faded wall contact filament & corner glints
+        let seamAlpha = contactBlend * s
+        if seamAlpha > 0.01 {
+            let seamHalf = w + flare * 0.42
+            let seamPath = CGMutablePath()
+            seamPath.move(to: CGPoint(x: wPt.x - t.dx * seamHalf, y: wPt.y - t.dy * seamHalf))
+            seamPath.addLine(to: CGPoint(x: wPt.x + t.dx * seamHalf, y: wPt.y + t.dy * seamHalf))
+
+            cg.addPath(seamPath)
+            cg.setStrokeColor(tintNS.withAlphaComponent(0.22 * seamAlpha).cgColor)
+            cg.setLineWidth(3.6)
+            cg.strokePath()
+
+            cg.addPath(seamPath)
+            cg.setStrokeColor(NSColor.white.withAlphaComponent(0.84 * seamAlpha).cgColor)
+            cg.setLineWidth(1.2)
+            cg.strokePath()
+
+            let jPos = CGPoint(x: wPt.x + t.dx * w, y: wPt.y + t.dy * w)
+            let jNeg = CGPoint(x: wPt.x - t.dx * w, y: wPt.y - t.dy * w)
+            for corner in [jNeg, jPos] {
+                drawHotspot(at: corner, radius: 5.0, intensity: 0.50 * seamAlpha, in: cg)
+            }
+        }
+
+        cg.restoreGState()
     }
 
-    // MARK: Bubble-to-Bubble Plateau Septum & Meniscus Bridges
+    // MARK: Unified Bubble-to-Bubble Plateau Septum & Meniscus Bridges
 
     private func drawPairMeniscus(_ pair: PairMeniscusGeometry, in cg: CGContext) {
-        let strength = min(max(pair.strength, 0), 1)
-        guard strength > 0.02 else { return }
+        let rawStrength = min(max(pair.strength, 0), 1)
+        guard rawStrength > 0.02 else { return }
+
+        let s = Self.smoothstep(0, 1, rawStrength)
+        let contactBlend = min(max(pair.contactBlend, 0), 1)
 
         let cA = toStage(pair.centerA)
         let cB = toStage(pair.centerB)
@@ -222,61 +343,124 @@ final class BubbleCohesionOverlayView: NSView {
             : BubbleColor.nsColor(pair.colorHexB)
         let blendColor = colorA.blended(withFraction: 0.5, of: colorB) ?? colorA
 
-        if pair.gap < 3.5 && w > 1.0 {
+        let angleA = atan2(n.dy, n.dx)
+        let angleB = atan2(-n.dy, -n.dx)
+
+        let distA = max((mid.x - cA.x) * n.dx + (mid.y - cA.y) * n.dy, 0.001)
+        let distB = max((cB.x - mid.x) * n.dx + (cB.y - mid.y) * n.dy, 0.001)
+        let isOverlapping = pair.gap <= 0.01 && w > 0.5
+        let baseThetaA: CGFloat = isOverlapping ? atan2(w, distA) : 0
+        let baseThetaB: CGFloat = isOverlapping ? atan2(w, distB) : 0
+
+        let thetaA = min(baseThetaA + pair.filletArc, .pi * 0.44)
+        let thetaB = min(baseThetaB + pair.filletArc, .pi * 0.44)
+
+        let cosA = cos(thetaA)
+        let sinA = sin(thetaA)
+        let cosB = cos(thetaB)
+        let sinB = sin(thetaB)
+
+        let aPos = CGPoint(
+            x: cA.x + (n.dx * cosA + t.dx * sinA) * pair.radiusA,
+            y: cA.y + (n.dy * cosA + t.dy * sinA) * pair.radiusA
+        )
+        let aNeg = CGPoint(
+            x: cA.x + (n.dx * cosA - t.dx * sinA) * pair.radiusA,
+            y: cA.y + (n.dy * cosA - t.dy * sinA) * pair.radiusA
+        )
+        let bPos = CGPoint(
+            x: cB.x + (-n.dx * cosB + t.dx * sinB) * pair.radiusB,
+            y: cB.y + (-n.dy * cosB + t.dy * sinB) * pair.radiusB
+        )
+        let bNeg = CGPoint(
+            x: cB.x + (-n.dx * cosB - t.dx * sinB) * pair.radiusB,
+            y: cB.y + (-n.dy * cosB - t.dy * sinB) * pair.radiusB
+        )
+
+        // Exact C1 circle tangent vectors facing across the gap
+        let tanAPos = CGVector(dx: n.dx * sinA - t.dx * cosA, dy: n.dy * sinA - t.dy * cosA)
+        let tanANeg = CGVector(dx: n.dx * sinA + t.dx * cosA, dy: n.dy * sinA + t.dy * cosA)
+        let tanBPos = CGVector(dx: n.dx * sinB + t.dx * cosB, dy: n.dy * sinB + t.dy * cosB)
+        let tanBNeg = CGVector(dx: n.dx * sinB - t.dx * cosB, dy: n.dy * sinB - t.dy * cosB)
+
+        let chordSpan = hypot(bPos.x - aPos.x, bPos.y - aPos.y)
+        let nominalH = max(chordSpan * 0.44, 2.5)
+        let hAAlong = pair.radiusA * sinA
+        let hBAlong = pair.radiusB * sinB
+        let waistFloor: CGFloat = isOverlapping
+            ? w * 0.72
+            : max(2.0, min(hAAlong, hBAlong) * (0.36 - 0.18 * min(pair.gap / 26.0, 1.0)))
+
+        let maxHA = max(1.5, (hAAlong - waistFloor) / max(cosA, 0.25))
+        let maxHB = max(1.5, (hBAlong - waistFloor) / max(cosB, 0.25))
+        let hA = min(nominalH, maxHA)
+        let hB = min(nominalH, maxHB)
+
+        let c1Pos = CGPoint(x: aPos.x + tanAPos.dx * hA, y: aPos.y + tanAPos.dy * hA)
+        let c2Pos = CGPoint(x: bPos.x - tanBPos.dx * hB, y: bPos.y - tanBPos.dy * hB)
+        let c1Neg = CGPoint(x: aNeg.x + tanANeg.dx * hA, y: aNeg.y + tanANeg.dy * hA)
+        let c2Neg = CGPoint(x: bNeg.x - tanBNeg.dx * hB, y: bNeg.y - tanBNeg.dy * hB)
+
+        let glassAlphaScale: CGFloat = reduceTransparency ? 0.55 : 1.0
+        let bridgeColors = [
+            NSColor.white.withAlphaComponent(0.28 * s * glassAlphaScale).cgColor,
+            blendColor.withAlphaComponent(0.16 * s * glassAlphaScale).cgColor,
+            NSColor.clear.cgColor
+        ] as CFArray
+
+        // 1. Exterior liquid bridge / pocket fills (never overlapping bubble interiors)
+        if isOverlapping {
             let jPos = CGPoint(x: mid.x + t.dx * w, y: mid.y + t.dy * w)
             let jNeg = CGPoint(x: mid.x - t.dx * w, y: mid.y - t.dy * w)
-            let sagCtrl = CGPoint(x: mid.x + n.dx * (pair.laplaceSag * 2.0), y: mid.y + n.dy * (pair.laplaceSag * 2.0))
 
-            // Compute smooth perimeter attachment points slightly outside the triple junctions
-            let arcDelta = min(0.30, 0.14 + 0.16 * strength)
-
-            let distA = max((mid.x - cA.x) * n.dx + (mid.y - cA.y) * n.dy, 0)
-            let thetaA = min(atan2(w, distA) + arcDelta, .pi * 0.48)
-            let aPos = CGPoint(
-                x: cA.x + (n.dx * cos(thetaA) + t.dx * sin(thetaA)) * pair.radiusA,
-                y: cA.y + (n.dy * cos(thetaA) + t.dy * sin(thetaA)) * pair.radiusA
+            let pocketPos = CGMutablePath()
+            pocketPos.move(to: aPos)
+            pocketPos.addCurve(to: bPos, control1: c1Pos, control2: c2Pos)
+            pocketPos.addArc(
+                center: cB,
+                radius: pair.radiusB,
+                startAngle: angleB - thetaB,
+                endAngle: angleB - baseThetaB,
+                clockwise: false
             )
-            let aNeg = CGPoint(
-                x: cA.x + (n.dx * cos(thetaA) - t.dx * sin(thetaA)) * pair.radiusA,
-                y: cA.y + (n.dy * cos(thetaA) - t.dy * sin(thetaA)) * pair.radiusA
+            pocketPos.addArc(
+                center: cA,
+                radius: pair.radiusA,
+                startAngle: angleA + baseThetaA,
+                endAngle: angleA + thetaA,
+                clockwise: false
             )
+            pocketPos.closeSubpath()
 
-            let distB = max((cB.x - mid.x) * n.dx + (cB.y - mid.y) * n.dy, 0)
-            let thetaB = min(atan2(w, distB) + arcDelta, .pi * 0.48)
-            let bPos = CGPoint(
-                x: cB.x + (-n.dx * cos(thetaB) + t.dx * sin(thetaB)) * pair.radiusB,
-                y: cB.y + (-n.dy * cos(thetaB) + t.dy * sin(thetaB)) * pair.radiusB
+            let pocketNeg = CGMutablePath()
+            pocketNeg.move(to: aNeg)
+            pocketNeg.addCurve(to: bNeg, control1: c1Neg, control2: c2Neg)
+            pocketNeg.addArc(
+                center: cB,
+                radius: pair.radiusB,
+                startAngle: angleB + thetaB,
+                endAngle: angleB + baseThetaB,
+                clockwise: true
             )
-            let bNeg = CGPoint(
-                x: cB.x + (-n.dx * cos(thetaB) - t.dx * sin(thetaB)) * pair.radiusB,
-                y: cB.y + (-n.dy * cos(thetaB) - t.dy * sin(thetaB)) * pair.radiusB
+            pocketNeg.addArc(
+                center: cA,
+                radius: pair.radiusA,
+                startAngle: angleA - baseThetaA,
+                endAngle: angleA - thetaA,
+                clockwise: true
             )
+            pocketNeg.closeSubpath()
 
-            let bridgeOffset = max(3.5, min(min(pair.radiusA, pair.radiusB) * 0.10, 10.0)) * strength
-            let ctrlPos = CGPoint(x: jPos.x + t.dx * bridgeOffset, y: jPos.y + t.dy * bridgeOffset)
-            let ctrlNeg = CGPoint(x: jNeg.x - t.dx * bridgeOffset, y: jNeg.y - t.dy * bridgeOffset)
-
-            // 1. Concave Plateau meniscus bridge pocket fills at both ends
-            for (pA, pB, jPt, ctrl) in [(aPos, bPos, jPos, ctrlPos), (aNeg, bNeg, jNeg, ctrlNeg)] {
-                let pocket = CGMutablePath()
-                pocket.move(to: pA)
-                pocket.addQuadCurve(to: pB, control: ctrl)
-                pocket.addLine(to: jPt)
-                pocket.closeSubpath()
-
+            for (pocket, jPt) in [(pocketPos, jPos), (pocketNeg, jNeg)] {
                 cg.saveGState()
                 cg.addPath(pocket)
                 cg.clip()
                 if let grad = CGGradient(
                     colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                    colors: [
-                        NSColor.white.withAlphaComponent(0.55 * strength).cgColor,
-                        blendColor.withAlphaComponent(0.30 * strength).cgColor,
-                        NSColor.clear.cgColor
-                    ] as CFArray,
+                    colors: bridgeColors,
                     locations: [0.0, 0.5, 1.0]
                 ) {
-                    let spread = max(hypot(pB.x - pA.x, pB.y - pA.y) * 0.75, 14.0)
+                    let spread = max(hypot(bPos.x - aPos.x, bPos.y - aPos.y) * 0.85, 14.0)
                     cg.drawRadialGradient(
                         grad,
                         startCenter: jPt,
@@ -288,110 +472,121 @@ final class BubbleCohesionOverlayView: NSView {
                 }
                 cg.restoreGState()
             }
-
-            // 2. Soft outer caustic bloom & luminous inner halo across septum + meniscus arms
-            let filmGlowPath = CGMutablePath()
-            filmGlowPath.move(to: jNeg)
-            filmGlowPath.addQuadCurve(to: jPos, control: sagCtrl)
-            filmGlowPath.move(to: aPos)
-            filmGlowPath.addQuadCurve(to: jPos, control: CGPoint(x: (aPos.x + jPos.x) * 0.5 + t.dx * 1.2, y: (aPos.y + jPos.y) * 0.5 + t.dy * 1.2))
-            filmGlowPath.move(to: bPos)
-            filmGlowPath.addQuadCurve(to: jPos, control: CGPoint(x: (bPos.x + jPos.x) * 0.5 + t.dx * 1.2, y: (bPos.y + jPos.y) * 0.5 + t.dy * 1.2))
-            filmGlowPath.move(to: aNeg)
-            filmGlowPath.addQuadCurve(to: jNeg, control: CGPoint(x: (aNeg.x + jNeg.x) * 0.5 - t.dx * 1.2, y: (aNeg.y + jNeg.y) * 0.5 - t.dy * 1.2))
-            filmGlowPath.move(to: bNeg)
-            filmGlowPath.addQuadCurve(to: jNeg, control: CGPoint(x: (bNeg.x + jNeg.x) * 0.5 - t.dx * 1.2, y: (bNeg.y + jNeg.y) * 0.5 - t.dy * 1.2))
-
-            cg.saveGState()
-            cg.setLineCap(.round)
-            cg.setLineJoin(.round)
-
-            // Wide caustic bloom
-            cg.addPath(filmGlowPath)
-            cg.setStrokeColor(blendColor.withAlphaComponent((reduceTransparency ? 0.18 : 0.34) * strength).cgColor)
-            cg.setLineWidth(8.0)
-            cg.strokePath()
-
-            // Luminous inner halo
-            cg.addPath(filmGlowPath)
-            cg.setStrokeColor(NSColor.white.withAlphaComponent(0.48 * strength).cgColor)
-            cg.setLineWidth(3.0)
-            cg.strokePath()
-
-            // Concave meniscus outer bridges (continuous arc between A and B)
-            let bridgeRim = CGMutablePath()
-            bridgeRim.move(to: aPos)
-            bridgeRim.addQuadCurve(to: bPos, control: ctrlPos)
-            bridgeRim.move(to: aNeg)
-            bridgeRim.addQuadCurve(to: bNeg, control: ctrlNeg)
-            cg.addPath(bridgeRim)
-            cg.setStrokeColor(NSColor.white.withAlphaComponent(0.76 * strength).cgColor)
-            cg.setLineWidth(1.25)
-            cg.strokePath()
-
-            // Razor-crisp pure-white shared septum filament
-            let septumPath = CGMutablePath()
-            septumPath.move(to: jNeg)
-            septumPath.addQuadCurve(to: jPos, control: sagCtrl)
-            cg.addPath(septumPath)
-            cg.setStrokeColor(NSColor.white.withAlphaComponent(0.96 * strength).cgColor)
-            cg.setLineWidth(1.4)
-            cg.strokePath()
-
-            // Plateau triple-junction bright cusps
-            for cusp in [jNeg, jPos] {
-                drawHotspot(at: cusp, radius: 8.5 * (0.55 + 0.45 * strength), intensity: 0.85 * strength, in: cg)
-            }
-            cg.restoreGState()
         } else {
-            // Stretching hourglass liquid bridge when approaching / pulling apart
-            let bridgeW = max(5.0, w)
-            let attachA = CGPoint(x: cA.x + n.dx * (pair.radiusA * 0.92), y: cA.y + n.dy * (pair.radiusA * 0.92))
-            let attachB = CGPoint(x: cB.x - n.dx * (pair.radiusB * 0.92), y: cB.y - n.dy * (pair.radiusB * 0.92))
-            let waist = bridgeW * 0.38
-
-            let aPos = CGPoint(x: attachA.x + t.dx * bridgeW, y: attachA.y + t.dy * bridgeW)
-            let aNeg = CGPoint(x: attachA.x - t.dx * bridgeW, y: attachA.y - t.dy * bridgeW)
-            let bPos = CGPoint(x: attachB.x + t.dx * bridgeW, y: attachB.y + t.dy * bridgeW)
-            let bNeg = CGPoint(x: attachB.x - t.dx * bridgeW, y: attachB.y - t.dy * bridgeW)
-            let ctrlPos = CGPoint(x: mid.x + t.dx * waist, y: mid.y + t.dy * waist)
-            let ctrlNeg = CGPoint(x: mid.x - t.dx * waist, y: mid.y - t.dy * waist)
-
             let bridge = CGMutablePath()
             bridge.move(to: aPos)
-            bridge.addQuadCurve(to: bPos, control: ctrlPos)
-            bridge.addLine(to: bNeg)
-            bridge.addQuadCurve(to: aNeg, control: ctrlNeg)
+            bridge.addCurve(to: bPos, control1: c1Pos, control2: c2Pos)
+            bridge.addArc(
+                center: cB,
+                radius: pair.radiusB,
+                startAngle: angleB - thetaB,
+                endAngle: angleB + thetaB,
+                clockwise: false
+            )
+            bridge.addCurve(to: aNeg, control1: c2Neg, control2: c1Neg)
+            bridge.addArc(
+                center: cA,
+                radius: pair.radiusA,
+                startAngle: angleA - thetaA,
+                endAngle: angleA + thetaA,
+                clockwise: false
+            )
             bridge.closeSubpath()
 
             cg.saveGState()
             cg.addPath(bridge)
-            cg.setFillColor(blendColor.withAlphaComponent(0.20 * strength).cgColor)
-            cg.fillPath()
-
-            let bridgeEdges = CGMutablePath()
-            bridgeEdges.move(to: aPos)
-            bridgeEdges.addQuadCurve(to: bPos, control: ctrlPos)
-            bridgeEdges.move(to: aNeg)
-            bridgeEdges.addQuadCurve(to: bNeg, control: ctrlNeg)
-            cg.addPath(bridgeEdges)
-            cg.setLineCap(.round)
-            cg.setStrokeColor(NSColor.white.withAlphaComponent(0.68 * strength).cgColor)
-            cg.setLineWidth(1.25)
-            cg.strokePath()
+            cg.clip()
+            if let grad = CGGradient(
+                colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                colors: bridgeColors,
+                locations: [0.0, 0.55, 1.0]
+            ) {
+                let spread = max(hypot(bPos.x - aNeg.x, bPos.y - aNeg.y) * 0.65, 16.0)
+                cg.drawRadialGradient(
+                    grad,
+                    startCenter: mid,
+                    startRadius: 0,
+                    endCenter: mid,
+                    endRadius: spread,
+                    options: [.drawsAfterEndLocation]
+                )
+            }
             cg.restoreGState()
         }
+
+        // 2. Outer concave meniscus rims
+        let meniscusRims = CGMutablePath()
+        meniscusRims.move(to: aPos)
+        meniscusRims.addCurve(to: bPos, control1: c1Pos, control2: c2Pos)
+        meniscusRims.move(to: aNeg)
+        meniscusRims.addCurve(to: bNeg, control1: c1Neg, control2: c2Neg)
+
+        cg.saveGState()
+        cg.setLineCap(.round)
+        cg.setLineJoin(.round)
+
+        cg.addPath(meniscusRims)
+        cg.setStrokeColor(NSColor(srgbRed: 0.04, green: 0.07, blue: 0.14, alpha: 0.09 * s).cgColor)
+        cg.setLineWidth(2.2)
+        cg.strokePath()
+
+        cg.addPath(meniscusRims)
+        cg.setStrokeColor(blendColor.withAlphaComponent((reduceTransparency ? 0.15 : 0.24) * s).cgColor)
+        cg.setLineWidth(4.2)
+        cg.strokePath()
+
+        cg.addPath(meniscusRims)
+        cg.setStrokeColor(NSColor.white.withAlphaComponent(0.76 * s).cgColor)
+        cg.setLineWidth(1.15)
+        cg.strokePath()
+
+        // 3. Shared Laplace-curved septum filament & triple-junction glints (smoothly faded by contactBlend)
+        let septumAlpha = contactBlend * s
+        if septumAlpha > 0.01 && w > 0.5 {
+            let jPos = CGPoint(x: mid.x + t.dx * w, y: mid.y + t.dy * w)
+            let jNeg = CGPoint(x: mid.x - t.dx * w, y: mid.y - t.dy * w)
+            let sagCtrl = CGPoint(
+                x: mid.x + n.dx * (pair.laplaceSag * 2.0),
+                y: mid.y + n.dy * (pair.laplaceSag * 2.0)
+            )
+
+            let septumPath = CGMutablePath()
+            septumPath.move(to: jNeg)
+            septumPath.addQuadCurve(to: jPos, control: sagCtrl)
+
+            // Delicate iridescent soap-film bloom along shared septum
+            cg.addPath(septumPath)
+            cg.setStrokeColor(NSColor(srgbRed: 0.92, green: 0.80, blue: 1.0, alpha: 0.16 * septumAlpha).cgColor)
+            cg.setLineWidth(4.8)
+            cg.strokePath()
+
+            cg.addPath(septumPath)
+            cg.setStrokeColor(blendColor.withAlphaComponent((reduceTransparency ? 0.16 : 0.26) * septumAlpha).cgColor)
+            cg.setLineWidth(3.4)
+            cg.strokePath()
+
+            cg.addPath(septumPath)
+            cg.setStrokeColor(NSColor.white.withAlphaComponent(0.86 * septumAlpha).cgColor)
+            cg.setLineWidth(1.2)
+            cg.strokePath()
+
+            for cusp in [jNeg, jPos] {
+                drawHotspot(at: cusp, radius: 5.5, intensity: 0.54 * septumAlpha, in: cg)
+            }
+        }
+
+        cg.restoreGState()
     }
 
     private func drawHotspot(at pt: CGPoint, radius: CGFloat, intensity: CGFloat, in cg: CGContext) {
-        guard let grad = CGGradient(
+        guard intensity > 0.005, let grad = CGGradient(
             colorsSpace: CGColorSpaceCreateDeviceRGB(),
             colors: [
                 NSColor.white.withAlphaComponent(intensity).cgColor,
-                NSColor(srgbRed: 0.80, green: 0.92, blue: 1.0, alpha: intensity * 0.45).cgColor,
+                NSColor(srgbRed: 0.80, green: 0.92, blue: 1.0, alpha: intensity * 0.40).cgColor,
                 NSColor.clear.cgColor
             ] as CFArray,
-            locations: [0.0, 0.42, 1.0]
+            locations: [0.0, 0.45, 1.0]
         ) else { return }
         cg.drawRadialGradient(
             grad,
@@ -417,7 +612,7 @@ final class BubbleCohesionOverlayView: NSView {
 
         cg.saveGState()
 
-        // Expanding soap-film rupture ring
+        // Expanding soap-film rupture ring with faint iridescent halo
         let ringRadius = burst.radius * (0.96 + 0.48 * p)
         let ringRect = CGRect(
             x: center.x - ringRadius,
@@ -425,8 +620,12 @@ final class BubbleCohesionOverlayView: NSView {
             width: ringRadius * 2.0,
             height: ringRadius * 2.0
         )
-        cg.setStrokeColor(NSColor.white.withAlphaComponent(0.82 * alpha * alpha).cgColor)
-        cg.setLineWidth(max(0.6, 2.2 * (1.0 - p)))
+        cg.setStrokeColor(tintNS.withAlphaComponent(0.32 * alpha * alpha).cgColor)
+        cg.setLineWidth(max(1.2, 4.0 * (1.0 - p)))
+        cg.strokeEllipse(in: ringRect)
+
+        cg.setStrokeColor(NSColor.white.withAlphaComponent(0.86 * alpha * alpha).cgColor)
+        cg.setLineWidth(max(0.6, 2.0 * (1.0 - p)))
         cg.strokeEllipse(in: ringRect)
 
         // Initial puncture flash
@@ -435,29 +634,44 @@ final class BubbleCohesionOverlayView: NSView {
             drawHotspot(at: center, radius: burst.radius * (0.45 + 0.5 * p), intensity: flashAlpha, in: cg)
         }
 
-        // Flying glass/liquid droplets
+        // Flying crystal-glass droplets with dark refractive rim, caustic bounce, and pinprick glint
         for drop in burst.droplets {
             let dp = toStage(drop.position)
             let r = drop.radius
             guard r > 0.25 else { continue }
             let rect = CGRect(x: dp.x - r, y: dp.y - r, width: r * 2.0, height: r * 2.0)
 
-            cg.setFillColor(tintNS.withAlphaComponent(0.55 * alpha).cgColor)
+            cg.setFillColor(tintNS.withAlphaComponent(0.42 * alpha).cgColor)
             cg.fillEllipse(in: rect)
 
-            cg.setStrokeColor(NSColor.white.withAlphaComponent(0.88 * alpha).cgColor)
-            cg.setLineWidth(0.75)
+            cg.setStrokeColor(NSColor(srgbRed: 0.04, green: 0.07, blue: 0.14, alpha: 0.18 * alpha).cgColor)
+            cg.setLineWidth(1.1)
             cg.strokeEllipse(in: rect)
 
+            cg.setStrokeColor(NSColor.white.withAlphaComponent(0.90 * alpha).cgColor)
+            cg.setLineWidth(0.70)
+            cg.strokeEllipse(in: rect)
+
+            // Subtle lower-right caustic bounce inside droplet
+            let bounceR = max(0.5, r * 0.36)
+            let bounceRect = CGRect(
+                x: dp.x + r * 0.30 - bounceR,
+                y: dp.y - r * 0.32 - bounceR,
+                width: bounceR * 2.0,
+                height: bounceR * 2.0
+            )
+            cg.setFillColor(NSColor.white.withAlphaComponent(0.48 * alpha).cgColor)
+            cg.fillEllipse(in: bounceRect)
+
             // Tiny bright specular glint on upper-left of each droplet
-            let specR = max(0.5, r * 0.32)
+            let specR = max(0.45, r * 0.28)
             let specRect = CGRect(
                 x: dp.x - r * 0.38 - specR,
                 y: dp.y + r * 0.38 - specR,
                 width: specR * 2.0,
                 height: specR * 2.0
             )
-            cg.setFillColor(NSColor.white.withAlphaComponent(0.95 * alpha).cgColor)
+            cg.setFillColor(NSColor.white.withAlphaComponent(0.96 * alpha).cgColor)
             cg.fillEllipse(in: specRect)
         }
 

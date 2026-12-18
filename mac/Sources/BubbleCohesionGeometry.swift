@@ -15,12 +15,13 @@ struct BubbleClipPlane: Equatable {
     var chordHalfWidth: CGFloat
 }
 
-/// Visual layout for a single bubble after applying surface-tension shift and flattening planes.
+/// Visual layout for a single bubble after applying surface-tension shift, flattening planes, and stretch.
 struct BubbleVisualLayout: Equatable {
     let id: String
     let visualCenter: CGPoint
     let radius: CGFloat
     let clipPlanes: [BubbleClipPlane]
+    var stretchVector: CGVector = .zero
 }
 
 /// Screen-edge meniscus bridge geometry in desktop coordinates (`+y` up).
@@ -36,6 +37,8 @@ struct EdgeMeniscusGeometry: Equatable {
     let chordHalfWidth: CGFloat
     let strength: CGFloat
     let colorHex: String
+    var contactBlend: CGFloat = 0
+    var filletArc: CGFloat = 0.22
 }
 
 /// Bubble-to-bubble Plateau septum & concave meniscus bridge geometry in desktop coordinates (`+y` up).
@@ -55,6 +58,8 @@ struct PairMeniscusGeometry: Equatable {
     let colorHexA: String
     let colorHexB: String
     let gap: CGFloat
+    var contactBlend: CGFloat = 0
+    var filletArc: CGFloat = 0.22
 }
 
 /// Complete per-frame cohesion layout for all active desktop bubbles and meniscus bridges.
@@ -66,19 +71,33 @@ struct StageCohesionLayout: Equatable {
 
 enum BubbleCohesionGeometry {
     private static let contourSamples: [CGPoint] = {
-        let count = 128
+        let count = 160
         return (0..<count).map { idx in
             let angle = (CGFloat(idx) / CGFloat(count)) * (2.0 * .pi)
             return CGPoint(x: cos(angle), y: sin(angle))
         }
     }()
 
-    /// Computes exact visual centers, per-bubble flattening clip planes, and Plateau meniscus
-    /// bridge geometry for all bubbles, screen edges, and neighbor pairs.
+    private static func smoothstep(_ edge0: CGFloat, _ edge1: CGFloat, _ x: CGFloat) -> CGFloat {
+        let span = edge1 - edge0
+        guard abs(span) > 1e-6 else { return x >= edge1 ? 1 : 0 }
+        let t = min(max((x - edge0) / span, 0), 1)
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    private static func smin(_ a: CGFloat, _ b: CGFloat, k: CGFloat) -> CGFloat {
+        guard k > 1e-4 else { return min(a, b) }
+        let h = max(k - abs(a - b), 0) / k
+        return min(a, b) - h * h * h * k / 6.0
+    }
+
+    /// Computes exact visual centers, per-bubble flattening clip planes, organic stretch vectors,
+    /// and continuous Plateau meniscus bridge geometry for all bubbles, screen edges, and neighbor pairs.
     static func computeLayout(
         bodies: [BubbleBody],
         renderCenters: [String: CGPoint] = [:],
         colorsByID: [String: String] = [:],
+        visualScalesByID: [String: CGFloat] = [:],
         bounds: CGRect,
         cohesionEnabled: Bool
     ) -> StageCohesionLayout {
@@ -92,43 +111,43 @@ enum BubbleCohesionGeometry {
                     id: body.id,
                     visualCenter: center,
                     radius: body.radius,
-                    clipPlanes: []
+                    clipPlanes: [],
+                    stretchVector: .zero
                 )
             }
             return layout
         }
 
         let bodyByID = Dictionary(uniqueKeysWithValues: bodies.map { ($0.id, $0) })
+        let scaleByID: [String: CGFloat] = Dictionary(
+            uniqueKeysWithValues: bodies.map { ($0.id, max(visualScalesByID[$0.id] ?? 1.0, 0.5)) }
+        )
 
         struct PendingEdge {
             let edge: BubbleEdge
             let strength: CGFloat
             let wallCoord: CGFloat
             let outwardNormal: CGVector
-            let gap: CGFloat
-            let chordHalfWidth: CGFloat
         }
 
         struct PendingPair {
             let idA: String
             let idB: String
-            let midpoint: CGPoint
             let normal: CGVector
-            let tangent: CGVector
-            let chordHalfWidth: CGFloat
             let laplaceSag: CGFloat
             let strength: CGFloat
-            let gap: CGFloat
         }
 
         var shiftsByID: [String: CGVector] = Dictionary(uniqueKeysWithValues: bodies.map { ($0.id, .zero) })
+        var stretchByID: [String: CGVector] = Dictionary(uniqueKeysWithValues: bodies.map { ($0.id, .zero) })
         var pendingEdgesByID: [String: [PendingEdge]] = [:]
         var pendingPairs: [PendingPair] = []
 
         // 1. Screen-edge cohesion targets
         for body in bodies {
             let pos = renderCenters[body.id] ?? body.position
-            let r = body.radius
+            let scale = scaleByID[body.id] ?? 1.0
+            let effR = body.radius * scale
             var edges: [BubbleEdge: CGFloat] = body.edgeSquishes
             if let primary = body.adheredEdge, body.squish > (edges[primary] ?? 0) {
                 edges[primary] = body.squish
@@ -136,6 +155,7 @@ enum BubbleCohesionGeometry {
 
             for (edge, rawStrength) in edges where rawStrength > 0.02 {
                 let strength = min(max(rawStrength, 0), 1)
+                let s = smoothstep(0, 1, strength)
                 let inward = edge.inwardNormal
                 let outward = CGVector(dx: -inward.dx, dy: -inward.dy)
                 let wallCoord: CGFloat
@@ -143,33 +163,38 @@ enum BubbleCohesionGeometry {
                 switch edge {
                 case .left:
                     wallCoord = bounds.minX
-                    gap = pos.x - (bounds.minX + r)
+                    gap = pos.x - (bounds.minX + effR)
                 case .right:
                     wallCoord = bounds.maxX
-                    gap = (bounds.maxX - r) - pos.x
+                    gap = (bounds.maxX - effR) - pos.x
                 case .bottom:
                     wallCoord = bounds.minY
-                    gap = pos.y - (bounds.minY + r)
+                    gap = pos.y - (bounds.minY + effR)
                 case .top:
                     wallCoord = bounds.maxY
-                    gap = (bounds.maxY - r) - pos.y
+                    gap = (bounds.maxY - effR) - pos.y
                 }
 
-                let w = strength * 0.48 * r
-                let delta = r - sqrt(max(0, r * r - w * w))
-                let flushFactor = min(max(1.0 - max(0, gap) / 6.0, 0), 1)
-                let shiftMag = delta * flushFactor
+                let clampedGap = max(0, gap)
+                let w = s * 0.48 * effR
+                let delta = effR - sqrt(max(0, effR * effR - w * w))
+                let contactEase = smoothstep(0, 1, 1.0 - min(clampedGap, 10.0) / 10.0)
+                let shiftMag = delta * contactEase
                 shiftsByID[body.id, default: .zero].dx += outward.dx * shiftMag
                 shiftsByID[body.id, default: .zero].dy += outward.dy * shiftMag
+
+                if clampedGap > 0.5 && clampedGap < 30.0 {
+                    let stretchMag = sin(.pi * min(clampedGap / 28.0, 1.0)) * s * 0.042
+                    stretchByID[body.id, default: .zero].dx += outward.dx * stretchMag
+                    stretchByID[body.id, default: .zero].dy += outward.dy * stretchMag
+                }
 
                 pendingEdgesByID[body.id, default: []].append(
                     PendingEdge(
                         edge: edge,
                         strength: strength,
                         wallCoord: wallCoord,
-                        outwardNormal: outward,
-                        gap: max(0, gap),
-                        chordHalfWidth: w
+                        outwardNormal: outward
                     )
                 )
             }
@@ -187,8 +212,8 @@ enum BubbleCohesionGeometry {
                 let (a, b): (BubbleBody, BubbleBody) = bodyA.id < bodyB.id ? (bodyA, bodyB) : (bodyB, bodyA)
                 let posA = renderCenters[a.id] ?? a.position
                 let posB = renderCenters[b.id] ?? b.position
-                let rA = a.radius
-                let rB = b.radius
+                let effRA = a.radius * (scaleByID[a.id] ?? 1.0)
+                let effRB = b.radius * (scaleByID[b.id] ?? 1.0)
 
                 let dx = posB.x - posA.x
                 let dy = posB.y - posA.y
@@ -201,42 +226,42 @@ enum BubbleCohesionGeometry {
                         ? contact.normal
                         : CGVector(dx: -contact.normal.dx, dy: -contact.normal.dy)
                 }
-                let tangent = CGVector(dx: -normal.dy, dy: normal.dx)
-                let gap = max(0, dist - (rA + rB))
+                let gap = max(0, dist - (effRA + effRB))
 
                 let strengthB = b.neighborContacts.first { $0.partnerID == a.id }?.strength ?? 0
                 let strengthA = a.neighborContacts.first { $0.partnerID == b.id }?.strength ?? contact.strength
                 let strength = min(max(max(strengthA, strengthB), 0), 1)
                 guard strength > 0.02 else { continue }
 
-                let w = strength * 0.46 * min(rA, rB)
-                let deltaA = rA - sqrt(max(0, rA * rA - w * w))
-                let deltaB = rB - sqrt(max(0, rB * rB - w * w))
-                let flushFactor = min(max(1.0 - gap / 6.0, 0), 1)
+                let s = smoothstep(0, 1, strength)
+                let w = s * 0.46 * min(effRA, effRB)
+                let deltaA = effRA - sqrt(max(0, effRA * effRA - w * w))
+                let deltaB = effRB - sqrt(max(0, effRB * effRB - w * w))
+                let contactEase = smoothstep(0, 1, 1.0 - min(gap, 10.0) / 10.0)
 
-                shiftsByID[a.id, default: .zero].dx += normal.dx * deltaA * flushFactor
-                shiftsByID[a.id, default: .zero].dy += normal.dy * deltaA * flushFactor
-                shiftsByID[b.id, default: .zero].dx -= normal.dx * deltaB * flushFactor
-                shiftsByID[b.id, default: .zero].dy -= normal.dy * deltaB * flushFactor
+                shiftsByID[a.id, default: .zero].dx += normal.dx * deltaA * contactEase
+                shiftsByID[a.id, default: .zero].dy += normal.dy * deltaA * contactEase
+                shiftsByID[b.id, default: .zero].dx -= normal.dx * deltaB * contactEase
+                shiftsByID[b.id, default: .zero].dy -= normal.dy * deltaB * contactEase
 
-                let midpoint = CGPoint(
-                    x: posA.x + normal.dx * (rA + gap * 0.5),
-                    y: posA.y + normal.dy * (rA + gap * 0.5)
-                )
-                let radiusRatio = min(max((rB - rA) / max(rA + rB, 1.0), -0.35), 0.35)
+                if gap > 0.5 && gap < 28.0 {
+                    let stretchMag = sin(.pi * min(gap / 28.0, 1.0)) * s * 0.042
+                    stretchByID[a.id, default: .zero].dx += normal.dx * stretchMag
+                    stretchByID[a.id, default: .zero].dy += normal.dy * stretchMag
+                    stretchByID[b.id, default: .zero].dx -= normal.dx * stretchMag
+                    stretchByID[b.id, default: .zero].dy -= normal.dy * stretchMag
+                }
+
+                let radiusRatio = min(max((effRB - effRA) / max(effRA + effRB, 1.0), -0.35), 0.35)
                 let laplaceSag = radiusRatio * 0.22 * w
 
                 pendingPairs.append(
                     PendingPair(
                         idA: a.id,
                         idB: b.id,
-                        midpoint: midpoint,
                         normal: normal,
-                        tangent: tangent,
-                        chordHalfWidth: w,
                         laplaceSag: laplaceSag,
-                        strength: strength,
-                        gap: gap
+                        strength: strength
                     )
                 )
             }
@@ -248,13 +273,16 @@ enum BubbleCohesionGeometry {
 
         for body in bodies {
             let baseCenter = renderCenters[body.id] ?? body.position
+            let scale = scaleByID[body.id] ?? 1.0
+            let effR = body.radius * scale
+
             var shift = shiftsByID[body.id] ?? .zero
-            let maxShift = body.radius * 0.16
+            let maxShift = effR * 0.16
             let shiftMag = hypot(shift.dx, shift.dy)
             if shiftMag > maxShift, shiftMag > 1e-4 {
-                let scale = maxShift / shiftMag
-                shift.dx *= scale
-                shift.dy *= scale
+                let clampScale = maxShift / shiftMag
+                shift.dx *= clampScale
+                shift.dy *= clampScale
             }
             let visualCenter = CGPoint(x: baseCenter.x + shift.dx, y: baseCenter.y + shift.dy)
             visualCenterByID[body.id] = visualCenter
@@ -270,21 +298,24 @@ enum BubbleCohesionGeometry {
 
                 let wallDistance = (wallPoint.x - visualCenter.x) * edgeItem.outwardNormal.dx
                     + (wallPoint.y - visualCenter.y) * edgeItem.outwardNormal.dy
+                let penetration = max(0, effR - wallDistance)
+                let contactBlend = smoothstep(0, 1, penetration / 2.8)
+                let actualHalfWidth = penetration > 0
+                    ? sqrt(max(0, effR * effR - max(0, wallDistance) * max(0, wallDistance)))
+                    : 0
+                let gapVal = max(0, wallDistance - effR)
+                let filletArc = (0.16 + 0.22 * smoothstep(0, 1, edgeItem.strength))
+                    * (1.0 - 0.38 * min(gapVal / 30.0, 1.0))
 
-                let actualHalfWidth: CGFloat
-                if wallDistance < body.radius - 0.25 {
-                    let clampedDist = max(0, wallDistance)
-                    actualHalfWidth = sqrt(max(0, body.radius * body.radius - clampedDist * clampedDist))
+                if penetration > 0.15 {
                     clipPlanesByID[body.id, default: []].append(
                         BubbleClipPlane(
                             normal: edgeItem.outwardNormal,
-                            distance: wallDistance,
+                            distance: wallDistance / scale,
                             laplaceSag: 0,
-                            chordHalfWidth: actualHalfWidth
+                            chordHalfWidth: actualHalfWidth / scale
                         )
                     )
-                } else {
-                    actualHalfWidth = edgeItem.chordHalfWidth * 0.55
                 }
 
                 let tangent = CGVector(dx: -edgeItem.outwardNormal.dy, dy: edgeItem.outwardNormal.dx)
@@ -293,14 +324,16 @@ enum BubbleCohesionGeometry {
                         bubbleID: body.id,
                         edge: edgeItem.edge,
                         visualCenter: visualCenter,
-                        radius: body.radius,
+                        radius: effR,
                         wallPoint: wallPoint,
                         outwardNormal: edgeItem.outwardNormal,
                         tangent: tangent,
                         wallDistance: wallDistance,
                         chordHalfWidth: actualHalfWidth,
                         strength: edgeItem.strength,
-                        colorHex: colorsByID[body.id] ?? BubbleColor.defaultHex
+                        colorHex: colorsByID[body.id] ?? BubbleColor.defaultHex,
+                        contactBlend: contactBlend,
+                        filletArc: filletArc
                     )
                 )
             }
@@ -313,13 +346,19 @@ enum BubbleCohesionGeometry {
                   let centerA = visualCenterByID[pair.idA],
                   let centerB = visualCenterByID[pair.idB] else { continue }
 
-            let rA = bodyA.radius
-            let rB = bodyB.radius
+            let scaleA = scaleByID[pair.idA] ?? 1.0
+            let scaleB = scaleByID[pair.idB] ?? 1.0
+            let effRA = bodyA.radius * scaleA
+            let effRB = bodyB.radius * scaleB
+
             let dx = centerB.x - centerA.x
             let dy = centerB.y - centerA.y
             let d = hypot(dx, dy)
             let pairNormal = d > 1e-4 ? CGVector(dx: dx / d, dy: dy / d) : pair.normal
             let pairTangent = CGVector(dx: -pairNormal.dy, dy: pairNormal.dx)
+
+            let penetration = max(0, (effRA + effRB) - d)
+            let contactBlend = smoothstep(0, 1, penetration / 2.8)
 
             let distA: CGFloat
             let distB: CGFloat
@@ -327,45 +366,48 @@ enum BubbleCohesionGeometry {
             let visualGap: CGFloat
             let effectiveChord: CGFloat
 
-            if d < rA + rB - 0.25 && d > 1e-4 {
+            if penetration > 0.01 && d > 1e-4 {
                 // Visual spheres overlap: radical axis ensures both circles share the exact same chord
-                let rawDistA = (d * d + rA * rA - rB * rB) / (2.0 * d)
-                distA = min(max(rawDistA, 0.1 * rA), rA - 0.25)
+                let rawDistA = (d * d + effRA * effRA - effRB * effRB) / (2.0 * d)
+                distA = min(max(rawDistA, 0.1 * effRA), effRA)
                 distB = d - distA
                 visualMidpoint = CGPoint(
                     x: centerA.x + pairNormal.dx * distA,
                     y: centerA.y + pairNormal.dy * distA
                 )
                 visualGap = 0
-                effectiveChord = sqrt(max(0, rA * rA - distA * distA))
+                effectiveChord = sqrt(max(0, effRA * effRA - distA * distA))
             } else {
-                visualGap = max(0, d - (rA + rB))
-                distA = rA + visualGap * 0.5
-                distB = rB + visualGap * 0.5
+                visualGap = max(0, d - (effRA + effRB))
+                distA = effRA + visualGap * 0.5
+                distB = effRB + visualGap * 0.5
                 visualMidpoint = CGPoint(
                     x: centerA.x + pairNormal.dx * distA,
                     y: centerA.y + pairNormal.dy * distA
                 )
-                effectiveChord = pair.chordHalfWidth * 0.55
+                effectiveChord = 0
             }
 
-            if distA < rA - 0.25 {
+            let filletArc = (0.14 + 0.22 * smoothstep(0, 1, pair.strength))
+                * (1.0 - 0.40 * min(visualGap / 28.0, 1.0))
+
+            if effRA - distA > 0.15 {
                 clipPlanesByID[pair.idA, default: []].append(
                     BubbleClipPlane(
                         normal: pairNormal,
-                        distance: distA,
-                        laplaceSag: pair.laplaceSag,
-                        chordHalfWidth: effectiveChord
+                        distance: distA / scaleA,
+                        laplaceSag: pair.laplaceSag / scaleA,
+                        chordHalfWidth: effectiveChord / scaleA
                     )
                 )
             }
-            if distB < rB - 0.25 {
+            if effRB - distB > 0.15 {
                 clipPlanesByID[pair.idB, default: []].append(
                     BubbleClipPlane(
                         normal: CGVector(dx: -pairNormal.dx, dy: -pairNormal.dy),
-                        distance: distB,
-                        laplaceSag: -pair.laplaceSag,
-                        chordHalfWidth: effectiveChord
+                        distance: distB / scaleB,
+                        laplaceSag: -pair.laplaceSag / scaleB,
+                        chordHalfWidth: effectiveChord / scaleB
                     )
                 )
             }
@@ -375,9 +417,9 @@ enum BubbleCohesionGeometry {
                     idA: pair.idA,
                     idB: pair.idB,
                     centerA: centerA,
-                    radiusA: rA,
+                    radiusA: effRA,
                     centerB: centerB,
-                    radiusB: rB,
+                    radiusB: effRB,
                     midpoint: visualMidpoint,
                     normal: pairNormal,
                     tangent: pairTangent,
@@ -386,26 +428,36 @@ enum BubbleCohesionGeometry {
                     strength: pair.strength,
                     colorHexA: colorsByID[pair.idA] ?? BubbleColor.defaultHex,
                     colorHexB: colorsByID[pair.idB] ?? BubbleColor.defaultHex,
-                    gap: visualGap
+                    gap: visualGap,
+                    contactBlend: contactBlend,
+                    filletArc: filletArc
                 )
             )
         }
 
         for body in bodies {
             let vc = visualCenterByID[body.id] ?? (renderCenters[body.id] ?? body.position)
+            var stretch = stretchByID[body.id] ?? .zero
+            let stretchMag = hypot(stretch.dx, stretch.dy)
+            if stretchMag > 0.048, stretchMag > 1e-5 {
+                let sScale = 0.048 / stretchMag
+                stretch.dx *= sScale
+                stretch.dy *= sScale
+            }
             layout.bubblesByID[body.id] = BubbleVisualLayout(
                 id: body.id,
                 visualCenter: vc,
                 radius: body.radius,
-                clipPlanes: clipPlanesByID[body.id] ?? []
+                clipPlanes: clipPlanesByID[body.id] ?? [],
+                stretchVector: stretch
             )
         }
 
         return layout
     }
 
-    /// Generates a closed contour `CGPath` for a bubble of `radius` centered at `center`,
-    /// flattened along all active `clipPlanes` (with optional Laplace curvature).
+    /// Generates a C1-smooth closed contour `CGPath` for a bubble of `radius` centered at `center`,
+    /// flattened along all active `clipPlanes` using cubic smooth-minimum corner rounding and closed quadratic spline.
     static func makeBubbleContourPath(
         radius: CGFloat,
         clipPlanes: [BubbleClipPlane],
@@ -424,36 +476,49 @@ enum BubbleCohesionGeometry {
             )
         }
 
-        let path = CGMutablePath()
-        for (idx, unit) in contourSamples.enumerated() {
-            var px = unit.x * radius
-            var py = unit.y * radius
+        var points: [CGPoint] = []
+        points.reserveCapacity(contourSamples.count)
+
+        for unit in contourSamples {
+            let ux = unit.x
+            let uy = unit.y
+            var rFinal = radius
 
             for plane in activePlanes {
                 let nx = plane.normal.dx
                 let ny = plane.normal.dy
+                let cosA = ux * nx + uy * ny
+                guard cosA > 0.08 else { continue }
+
                 let tx = -ny
                 let ty = nx
+                let sinA = ux * tx + uy * ty
+                let estT = (plane.distance / cosA) * sinA
 
-                let projN = px * nx + py * ny
-                let projT = px * tx + py * ty
                 let w = max(plane.chordHalfWidth, 1.0)
-                let tNorm = min(abs(projT) / w, 1.0)
+                let tNorm = min(abs(estT) / w, 1.0)
                 let limit = plane.distance + plane.laplaceSag * max(0, 1.0 - tNorm * tNorm)
+                let rPlane = limit / cosA
 
-                if projN > limit {
-                    let excess = projN - limit
-                    px -= nx * excess
-                    py -= ny * excess
-                }
+                let depth = max(0, radius - plane.distance)
+                let k = min(max(depth * 0.95, 0.5), radius * 0.14)
+                rFinal = smin(rFinal, rPlane, k: k)
             }
 
-            let pt = CGPoint(x: center.x + px, y: center.y + py)
-            if idx == 0 {
-                path.move(to: pt)
-            } else {
-                path.addLine(to: pt)
-            }
+            rFinal = min(max(rFinal, radius * 0.15), radius)
+            points.append(CGPoint(x: center.x + ux * rFinal, y: center.y + uy * rFinal))
+        }
+
+        let path = CGMutablePath()
+        guard let last = points.last, let first = points.first else { return path }
+        let startMid = CGPoint(x: (last.x + first.x) * 0.5, y: (last.y + first.y) * 0.5)
+        path.move(to: startMid)
+
+        for i in points.indices {
+            let cur = points[i]
+            let next = points[(i + 1) % points.count]
+            let endMid = CGPoint(x: (cur.x + next.x) * 0.5, y: (cur.y + next.y) * 0.5)
+            path.addQuadCurve(to: endMid, control: cur)
         }
         path.closeSubpath()
         return path
