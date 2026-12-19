@@ -1054,6 +1054,38 @@ struct PlannerTests {
         check(postRecv.velocity.dx > 180 && postStrike.bubbleCollisionCooldown > 0,
               "energetic bubble collision rebounds cleanly and triggers cohesion cooldown")
 
+        // Moderate-speed bubble collision (< bubbleBounceSpeedThreshold) coheres and sticks together when cohesion is enabled.
+        var softStickWorld = BubblePhysicsWorld(bodies: [
+            bubble("softStriker", x: 400, y: 400, radius: 40, velocity: CGVector(dx: 180, dy: 0)),
+            bubble("softReceiver", x: 484, y: 400, radius: 40)
+        ])
+        for _ in 0..<60 {
+            softStickWorld.step(dt: 1.0 / 60.0, bounds: screen, settings: cohesionSettings, gravity: noGravity)
+        }
+        let softA = softStickWorld.body(id: "softStriker")!
+        let softB = softStickWorld.body(id: "softReceiver")!
+        let softDist = hypot(softB.position.x - softA.position.x, softB.position.y - softA.position.y)
+        check(softA.bubbleCollisionCooldown == 0 && softB.bubbleCollisionCooldown == 0
+              && softDist >= 79.5 && softDist < 82.0
+              && (softA.neighborContacts.first?.strength ?? 0) > 0.6
+              && (softB.neighborContacts.first?.strength ?? 0) > 0.6
+              && abs(softA.velocity.dx - softB.velocity.dx) < 5.0,
+              "moderate-speed collision below bounce threshold sticks together cleanly (dist=\(softDist), dv=\(abs(softA.velocity.dx - softB.velocity.dx)))")
+
+        // Same moderate-speed collision still bounces elastically apart when edgeCohesionEnabled == false.
+        var softBounceOffWorld = BubblePhysicsWorld(bodies: [
+            bubble("offStriker", x: 400, y: 400, radius: 40, velocity: CGVector(dx: 180, dy: 0)),
+            bubble("offReceiver", x: 484, y: 400, radius: 40)
+        ])
+        for _ in 0..<6 {
+            softBounceOffWorld.step(dt: 1.0 / 60.0, bounds: screen, settings: flatSettings, gravity: noGravity)
+        }
+        let offA = softBounceOffWorld.body(id: "offStriker")!
+        let offB = softBounceOffWorld.body(id: "offReceiver")!
+        let offDist = hypot(offB.position.x - offA.position.x, offB.position.y - offA.position.y)
+        check(offB.velocity.dx > 100 && offDist > 84.0,
+              "moderate-speed collision rebounds elastically when cohesion is disabled (vxB=\(offB.velocity.dx), dist=\(offDist))")
+
         // BubbleCohesionGeometry computes flattened edge & pair menisci + valid closed contour paths.
         let cornerBody = BubbleBody(
             id: "corner",
@@ -1221,81 +1253,161 @@ struct PlannerTests {
         check(!stick.contains(screenPoint: CGPoint(x: 900, y: 200), in: screen),
               "wooden stick capsule hit-test ignores distant desktop clicks")
 
-        let nearTarget = bubble("nearTask", x: 320, y: 580, radius: 44)
+        let offRayNear = bubble("nearTask", x: 180, y: 520, radius: 44)
         let farTarget = bubble("farTask", x: 860, y: 620, radius: 44)
 
         // Quick tap (< 0.22s) cancels cleanly without launching.
-        stick.beginHold(at: restPos, time: 1.0, bounds: screen, bodies: [nearTarget, farTarget])
-        _ = stick.step(dt: 1.0 / 60.0, now: 1.08, bounds: screen, bodies: [nearTarget, farTarget])
-        let launchedQuickTap = stick.endHold(time: 1.09, bounds: screen, bodies: [nearTarget, farTarget])
+        stick.beginHold(at: restPos, time: 1.0, bounds: screen, bodies: [offRayNear, farTarget])
+        _ = stick.step(dt: 1.0 / 60.0, now: 1.08, bounds: screen, bodies: [offRayNear, farTarget], pierceableIDs: ["farTask"])
+        let launchedQuickTap = stick.endHold(time: 1.09, bounds: screen, bodies: [offRayNear, farTarget])
         check(!launchedQuickTap && stick.phase == .idle,
               "quick tap on wooden stick cancels cleanly without launching")
 
-        // In-place long press (>= 0.22s) arms, locks onto nearest bubble, launches on release, and pierces it.
-        stick.beginHold(at: restPos, time: 2.0, bounds: screen, bodies: [nearTarget, farTarget])
-        let armedEvent = stick.step(dt: 1.0 / 60.0, now: 2.26, bounds: screen, bodies: [nearTarget, farTarget])
-        check(armedEvent == .armed && stick.isArmed && stick.lockedTargetID == "nearTask",
-              "holding the wooden stick arms it and locks onto the nearest bubble")
-        let launchedLongPress = stick.endHold(time: 2.30, bounds: screen, bodies: [nearTarget, farTarget])
+        // In-place long press (>= 0.22s) arms at restAngle with NO auto-locking onto nearby bubbles.
+        stick.beginHold(at: restPos, time: 2.0, bounds: screen, bodies: [offRayNear, farTarget])
+        let armedEvent = stick.step(dt: 1.0 / 60.0, now: 2.26, bounds: screen, bodies: [offRayNear, farTarget], pierceableIDs: ["farTask"])
+        check(armedEvent == .armed && stick.isArmed && stick.lockedTargetID == nil
+              && stick.lockedTargetPoint == nil && abs(stick.angle - WoodenStickModel.restAngle) < 1e-4,
+              "holding the wooden stick arms at restAngle without auto-locking onto nearby bubbles")
+        let launchedLongPress = stick.endHold(time: 2.30, bounds: screen, bodies: [offRayNear, farTarget])
         check(launchedLongPress && stick.phase == .flying,
               "releasing an armed wooden stick launches it into flight")
 
-        var piercedEntryID: String?
+        var inPlacePiercedID: String?
         var simNow = 2.30
-        for _ in 0..<180 {
+        for _ in 0..<240 {
             simNow += 1.0 / 120.0
-            let ev = stick.step(dt: 1.0 / 120.0, now: simNow, bounds: screen, bodies: [nearTarget, farTarget])
+            let ev = stick.step(dt: 1.0 / 120.0, now: simNow, bounds: screen, bodies: [offRayNear, farTarget], pierceableIDs: ["farTask"])
             if case .pierced(let id, _, _) = ev {
-                piercedEntryID = id
+                inPlacePiercedID = id
             }
             if stick.phase == .idle { break }
         }
-        check(piercedEntryID == "nearTask",
-              "flying wooden stick pierces the target bubble cleanly without tunneling")
-        check(stick.phase == .idle,
-              "after piercing, the wooden stick glides and returns to rest in the top-left corner")
+        check(inPlacePiercedID == nil && stick.phase == .idle,
+              "launching without aiming flies along restAngle instead of homing into off-angle bubbles")
 
-        // Manual drag-aim targets a specific distant bubble instead of the nearest bubble.
-        stick.beginHold(at: restPos, time: 5.0, bounds: screen, bodies: [nearTarget, farTarget])
-        stick.updateHold(cursor: farTarget.position, time: 5.15, bounds: screen, bodies: [nearTarget, farTarget])
-        _ = stick.step(dt: 1.0 / 60.0, now: 5.16, bounds: screen, bodies: [nearTarget, farTarget])
-        check(stick.hasManualAim && stick.isArmed && stick.lockedTargetID == "farTask",
-              "holding and dragging toward a specific bubble locks onto that bubble")
-        _ = stick.endHold(time: 5.18, bounds: screen, bodies: [nearTarget, farTarget])
+        // Manual drag-aim aims strictly at the cursor direction (no magnetic lock) and pierces a COMPLETED bubble in its path.
+        stick.beginHold(at: restPos, time: 5.0, bounds: screen, bodies: [offRayNear, farTarget])
+        stick.updateHold(cursor: farTarget.position, time: 5.15, bounds: screen, bodies: [offRayNear, farTarget])
+        _ = stick.step(dt: 1.0 / 60.0, now: 5.16, bounds: screen, bodies: [offRayNear, farTarget], pierceableIDs: ["farTask"])
+        let expectedFarAngle = atan2(farTarget.position.y - restPos.y, farTarget.position.x - restPos.x)
+        check(stick.hasManualAim && stick.isArmed && stick.lockedTargetID == nil
+              && stick.lockedTargetPoint == nil && abs(stick.angle - expectedFarAngle) < 1e-4,
+              "manual drag-aim points directly toward cursor without magnetic locking")
+        _ = stick.endHold(time: 5.18, bounds: screen, bodies: [offRayNear, farTarget])
         var manualPiercedID: String?
         simNow = 5.18
         for _ in 0..<240 {
             simNow += 1.0 / 120.0
-            if case .pierced(let id, _, _) = stick.step(dt: 1.0 / 120.0, now: simNow, bounds: screen, bodies: [nearTarget, farTarget]) {
+            if case .pierced(let id, _, _) = stick.step(dt: 1.0 / 120.0, now: simNow, bounds: screen, bodies: [offRayNear, farTarget], pierceableIDs: ["farTask"]) {
                 manualPiercedID = id
             }
             if stick.phase == .idle { break }
         }
         check(manualPiercedID == "farTask",
-              "manually aimed stick pierces the selected target bubble")
+              "manually aimed stick pierces a completed bubble directly on its trajectory")
+
+        // Aiming directly at an INCOMPLETE bubble deflects cleanly and never pierces it.
+        stick.beginHold(at: restPos, time: 5.8, bounds: screen, bodies: [farTarget])
+        stick.updateHold(cursor: farTarget.position, time: 5.95, bounds: screen, bodies: [farTarget])
+        _ = stick.step(dt: 1.0 / 60.0, now: 5.96, bounds: screen, bodies: [farTarget], pierceableIDs: [])
+        _ = stick.endHold(time: 5.98, bounds: screen, bodies: [farTarget])
+        var incompletePiercedID: String?
+        var incompleteDeflectedID: String?
+        simNow = 5.98
+        for _ in 0..<240 {
+            simNow += 1.0 / 120.0
+            let ev = stick.step(dt: 1.0 / 120.0, now: simNow, bounds: screen, bodies: [farTarget], pierceableIDs: [])
+            if case .pierced(let id, _, _) = ev { incompletePiercedID = id }
+            if case .deflected(let id, _, _) = ev { incompleteDeflectedID = id }
+            if stick.phase == .idle { break }
+        }
+        check(incompletePiercedID == nil && incompleteDeflectedID == "farTask" && stick.phase == .idle,
+              "incomplete bubble deflects the wooden stick and cannot be pierced")
+
+        // Aiming slightly outside a bubble's radius does NOT magnetically snap onto it.
+        let nearMissTarget = bubble("nearMiss", x: 500, y: 500, radius: 40)
+        let aimDir = CGVector(dx: nearMissTarget.position.x - restPos.x, dy: nearMissTarget.position.y - restPos.y)
+        let aimLen = hypot(aimDir.dx, aimDir.dy)
+        let perpN = CGVector(dx: -aimDir.dy / aimLen, dy: aimDir.dx / aimLen)
+        let offEdgeCursor = CGPoint(x: nearMissTarget.position.x + perpN.dx * 50.0, y: nearMissTarget.position.y + perpN.dy * 50.0)
+        stick.beginHold(at: restPos, time: 6.5, bounds: screen, bodies: [nearMissTarget])
+        stick.updateHold(cursor: offEdgeCursor, time: 6.65, bounds: screen, bodies: [nearMissTarget])
+        _ = stick.step(dt: 1.0 / 60.0, now: 6.66, bounds: screen, bodies: [nearMissTarget], pierceableIDs: ["nearMiss"])
+        _ = stick.endHold(time: 6.68, bounds: screen, bodies: [nearMissTarget])
+        var nearMissPiercedID: String?
+        simNow = 6.68
+        for _ in 0..<240 {
+            simNow += 1.0 / 120.0
+            if case .pierced(let id, _, _) = stick.step(dt: 1.0 / 120.0, now: simNow, bounds: screen, bodies: [nearMissTarget], pierceableIDs: ["nearMiss"]) {
+                nearMissPiercedID = id
+            }
+            if stick.phase == .idle { break }
+        }
+        check(nearMissPiercedID == nil && stick.phase == .idle,
+              "aiming beside a bubble misses cleanly instead of snapping onto it")
 
         // Missing all bubbles flies out of bounds and returns smoothly to .idle.
         stick.beginHold(at: restPos, time: 8.0, bounds: screen, bodies: [])
-        _ = stick.step(dt: 1.0 / 60.0, now: 8.30, bounds: screen, bodies: [])
+        _ = stick.step(dt: 1.0 / 60.0, now: 8.30, bounds: screen, bodies: [], pierceableIDs: [])
         _ = stick.endHold(time: 8.30, bounds: screen, bodies: [])
         simNow = 8.30
         for _ in 0..<240 {
             simNow += 1.0 / 120.0
-            _ = stick.step(dt: 1.0 / 120.0, now: simNow, bounds: screen, bodies: [])
+            _ = stick.step(dt: 1.0 / 60.0, now: simNow, bounds: screen, bodies: [], pierceableIDs: [])
             if stick.phase == .idle { break }
         }
         check(stick.phase == .idle,
               "a launched wooden stick that misses all bubbles returns cleanly to rest")
 
-        // Completing a pierced pinned task via PlannerStore.toggle marks it done and removes it from pinnedEntries.
+        // Completing a pinned task marks pendingBubblePop = true until pierced/dismissed.
         let pierceStore = temporaryStore()
+        pierceStore.shouldMarkCompletedPinnedForPop = { true }
         let pierceEntry = Entry(title: "Pierced Task", kind: .task, pinnedToDesktop: true)
         check(pierceStore.save(pierceEntry, replacing: nil), "saving a pinned entry for pierce completion succeeds")
         check(pierceStore.pinnedEntries.count == 1, "pinned entry starts visible as a desktop bubble")
         pierceStore.toggle(pierceEntry.id)
         check(pierceStore.entries.first(where: { $0.id == pierceEntry.id })?.done == true
-              && pierceStore.pinnedEntries.isEmpty,
-              "piercing a pinned bubble marks the task done and removes its desktop bubble")
+              && pierceStore.pinnedEntries.isEmpty
+              && pierceStore.pendingPopEntries.map(\.id) == [pierceEntry.id]
+              && pierceStore.desktopBubbleEntries.map(\.id) == [pierceEntry.id],
+              "ticking a pinned task keeps it in desktopBubbleEntries as pendingBubblePop with a red dot")
+        pierceStore.dismissPoppedBubble(pierceEntry.id)
+        check(pierceStore.entries.first(where: { $0.id == pierceEntry.id })?.done == true
+              && pierceStore.pendingPopEntries.isEmpty
+              && pierceStore.desktopBubbleEntries.isEmpty,
+              "dismissPoppedBubble removes the completed bubble while keeping the task done")
+
+        // Reopening or unpinning clears pendingBubblePop.
+        pierceStore.toggle(pierceEntry.id)
+        pierceStore.toggle(pierceEntry.id)
+        check(pierceStore.pendingPopEntries.map(\.id) == [pierceEntry.id],
+              "re-completing a pinned entry re-arms pendingBubblePop")
+        pierceStore.toggle(pierceEntry.id)
+        check(pierceStore.pendingPopEntries.isEmpty,
+              "reopening a completed pinned entry clears pendingBubblePop")
+        pierceStore.toggle(pierceEntry.id)
+        pierceStore.togglePin(pierceEntry.id)
+        check(pierceStore.pendingPopEntries.isEmpty && pierceStore.desktopBubbleEntries.isEmpty,
+              "unpinning a pending-pop entry clears pendingBubblePop")
+
+        // Repeating pinned entry marks pendingBubblePop only on the completed copy.
+        let repeatPopStore = temporaryStore()
+        repeatPopStore.shouldMarkCompletedPinnedForPop = { true }
+        let repeatPinned = Entry(
+            title: "Daily Stretch",
+            kind: .task,
+            date: DateText.day(.now),
+            repeatRule: RepeatRule(unit: .day, interval: 1),
+            pinnedToDesktop: true
+        )
+        _ = repeatPopStore.save(repeatPinned, replacing: nil)
+        repeatPopStore.toggle(repeatPinned.id)
+        let finishedCopy = repeatPopStore.entries.first { $0.id == repeatPinned.id }
+        let upcomingCopy = repeatPopStore.entries.first { $0.id != repeatPinned.id }
+        check(finishedCopy?.done == true && finishedCopy?.pendingBubblePop == true
+              && upcomingCopy?.done == false && upcomingCopy?.pendingBubblePop == nil,
+              "completing a repeating pinned task sets pendingBubblePop only on the finished occurrence")
 
         // MARK: Desktop Stickies Mode, Customization, Geometry & Inline Notes
 
@@ -1315,6 +1427,15 @@ struct PlannerTests {
               "legacy BubbleSettings JSON defaults displayMode to .bubbles")
         check(decodedLegacySettings?.sticky == StickySettings.default,
               "legacy BubbleSettings JSON defaults sticky settings to StickySettings.default")
+        check(decodedLegacySettings?.woodenStickEnabled == true && BubbleSettings.default.woodenStickEnabled == true,
+              "woodenStickEnabled defaults to true and decodes safely from legacy JSON")
+
+        var stickDisabledSettings = BubbleSettings()
+        stickDisabledSettings.woodenStickEnabled = false
+        let encodedStickDisabled = try! JSONEncoder().encode(stickDisabledSettings)
+        let decodedStickDisabled = try! JSONDecoder().decode(BubbleSettings.self, from: encodedStickDisabled)
+        check(decodedStickDisabled.woodenStickEnabled == false,
+              "woodenStickEnabled round-trips through JSON when disabled")
 
         // DesktopDisplayMode + StickySettings round-trip and clamping.
         var stickyBubbleSettings = BubbleSettings()
@@ -1771,6 +1892,666 @@ struct PlannerTests {
         let img2 = BubbleOpticsRenderer.image(for: clearOpticsSpec)
         check(img1 != nil && img1 === img2,
               "BubbleOpticsRenderer caches synthesized CGImages by normalized BubbleOpticsSpec")
+
+        // MARK: BubbleDisplayFields defaults, round-trip, & legacy JSON compatibility
+        let defaultFields = BubbleDisplayFields.default
+        check(!defaultFields.showSubject && !defaultFields.showDueDate && !defaultFields.showPriority && !defaultFields.showTags,
+              "BubbleDisplayFields defaults all optional fields to false for title-only bubbles")
+        check(BubbleSettings.default.bubbleDisplay == defaultFields,
+              "BubbleSettings.default uses title-only BubbleDisplayFields")
+
+        var customFieldSettings = BubbleSettings()
+        customFieldSettings.bubbleDisplay = BubbleDisplayFields(showSubject: true, showDueDate: true, showPriority: false, showTags: true)
+        let encodedFields = try! JSONEncoder().encode(customFieldSettings)
+        let decodedFields = try! JSONDecoder().decode(BubbleSettings.self, from: encodedFields)
+        check(decodedFields.bubbleDisplay == customFieldSettings.bubbleDisplay,
+              "BubbleDisplayFields round-trips cleanly inside BubbleSettings JSON")
+
+        let legacyBubbleDisplay = try! JSONDecoder().decode(BubbleSettings.self, from: Data("{}".utf8))
+        check(legacyBubbleDisplay.bubbleDisplay == BubbleDisplayFields.default,
+              "legacy BubbleSettings JSON defaults bubbleDisplay to title-only")
+
+        // MARK: BubbleCardPlacement geometry
+        let placementBounds = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        let cardSize = CGSize(width: 264, height: 180)
+        let rightFrame = BubbleCardPlacement.cardFrame(
+            bubbleCenter: CGPoint(x: 400, y: 400),
+            bubbleRadius: 50,
+            cardSize: cardSize,
+            bounds: placementBounds
+        )
+        check(rightFrame.minX > 450 && placementBounds.contains(rightFrame),
+              "BubbleCardPlacement places card to the right of centered bubble within bounds")
+
+        let flippedLeftFrame = BubbleCardPlacement.cardFrame(
+            bubbleCenter: CGPoint(x: 1120, y: 400),
+            bubbleRadius: 50,
+            cardSize: cardSize,
+            bounds: placementBounds
+        )
+        check(flippedLeftFrame.maxX < 1070 && placementBounds.contains(flippedLeftFrame),
+              "BubbleCardPlacement flips card to the left near the right screen edge")
+
+        let topClampedFrame = BubbleCardPlacement.cardFrame(
+            bubbleCenter: CGPoint(x: 500, y: 780),
+            bubbleRadius: 50,
+            cardSize: cardSize,
+            bounds: placementBounds
+        )
+        let bottomClampedFrame = BubbleCardPlacement.cardFrame(
+            bubbleCenter: CGPoint(x: 500, y: 20),
+            bubbleRadius: 50,
+            cardSize: cardSize,
+            bounds: placementBounds
+        )
+        check(topClampedFrame.maxY <= placementBounds.maxY - 12.0 + 0.01
+              && bottomClampedFrame.minY >= placementBounds.minY + 12.0 - 0.01,
+              "BubbleCardPlacement clamps vertical card coordinates inside screen margins")
+
+        // MARK: BubblePhysicsWorld.setLocked behavior
+        let lockStartPos = CGPoint(x: 600, y: 400)
+        var lockWorld = BubblePhysicsWorld(bodies: [
+            bubble("locked", x: lockStartPos.x, y: lockStartPos.y, radius: 44),
+            bubble("rammer", x: 450, y: 400, radius: 44, velocity: CGVector(dx: 420, dy: 0))
+        ])
+        lockWorld.setLocked(id: "locked", locked: true)
+        for _ in 0..<20 {
+            lockWorld.step(dt: 1.0 / 60.0, bounds: screen, settings: cohesionSettings, gravity: CGVector(dx: 0, dy: -0.6))
+        }
+        let lockedAfter = lockWorld.body(id: "locked")!
+        let rammerAfter = lockWorld.body(id: "rammer")!
+        check(hypot(lockedAfter.position.x - lockStartPos.x, lockedAfter.position.y - lockStartPos.y) < 0.01
+              && lockedAfter.speed == 0,
+              "locked bubble remains fixed under gravity and high-speed collision")
+        check(rammerAfter.velocity.dx < -100,
+              "striker rebounds cleanly off a locked bubble")
+
+        var lockIdleWorld = BubblePhysicsWorld(bodies: [
+            bubble("lockedOnly", x: 600, y: 400, radius: 44)
+        ])
+        let gravityCohesionSettings = BubbleSettings.default
+        lockIdleWorld.setLocked(id: "lockedOnly", locked: true)
+        check(lockIdleWorld.isIdle(settings: gravityCohesionSettings, gravity: CGVector(dx: 0, dy: -0.5)),
+              "stationary locked bubble allows isIdle to return true even under gravity")
+        lockIdleWorld.setLocked(id: "lockedOnly", locked: false)
+        for _ in 0..<10 {
+            lockIdleWorld.step(dt: 1.0 / 60.0, bounds: screen, settings: gravityCohesionSettings, gravity: CGVector(dx: 0, dy: -0.5))
+        }
+        check(lockIdleWorld.body(id: "lockedOnly")!.position.y < 395,
+              "unlocking a bubble resumes normal gravity motion")
+
+        // MARK: Basketball-bounce elastic compression & underdamped rebound
+        var basketWorld = BubblePhysicsWorld(bodies: [
+            bubble("bball", x: 1200 - 40 - 1, y: 400, radius: 40, velocity: CGVector(dx: 450, dy: 0))
+        ])
+        basketWorld.step(dt: 1.0 / 120.0, bounds: screen, settings: flatSettings, gravity: noGravity)
+        let afterWallHit = basketWorld.body(id: "bball")!
+        check(afterWallHit.impactSquish > 0.15
+              && afterWallHit.impactNormal.dx > 0.9
+              && afterWallHit.impactSquishVelocity > 1.0,
+              "basketball impact sets positive impactSquish, outward impactNormal, and spring velocity")
+
+        var sawNegativeRebound = false
+        for _ in 0..<25 {
+            basketWorld.step(dt: 1.0 / 60.0, bounds: screen, settings: flatSettings, gravity: noGravity)
+            if basketWorld.body(id: "bball")!.impactSquish < -0.01 {
+                sawNegativeRebound = true
+            }
+        }
+        check(sawNegativeRebound,
+              "underdamped impact spring oscillates past spherical into slight rebound elongation")
+
+        for _ in 0..<60 {
+            basketWorld.step(dt: 1.0 / 60.0, bounds: screen, settings: flatSettings, gravity: noGravity)
+        }
+        check(basketWorld.body(id: "bball")!.impactSquish == 0 && basketWorld.body(id: "bball")!.impactSquishVelocity == 0,
+              "basketball impact spring damps cleanly to zero at rest")
+
+        var gentleWorld = BubblePhysicsWorld(bodies: [
+            bubble("gentle", x: 1200 - 40 - 1, y: 400, radius: 40, velocity: CGVector(dx: 55, dy: 0))
+        ])
+        gentleWorld.step(dt: 1.0 / 60.0, bounds: screen, settings: flatSettings, gravity: noGravity)
+        check(gentleWorld.body(id: "gentle")!.impactSquish > 0.02,
+              "gentle impacts (~55 pt/s) still produce subtle elastic compression")
+
+        // MARK: Realistic Plateau cohesion geometry
+        let equalA = BubbleBody(
+            id: "eqA",
+            position: CGPoint(x: 400, y: 400),
+            radius: 50,
+            neighborContacts: [
+                BubbleNeighborContact(partnerID: "eqB", normal: CGVector(dx: 1, dy: 0), gap: 0, strength: 1.0, partnerRadius: 50)
+            ]
+        )
+        let equalB = BubbleBody(
+            id: "eqB",
+            position: CGPoint(x: 500, y: 400),
+            radius: 50,
+            neighborContacts: [
+                BubbleNeighborContact(partnerID: "eqA", normal: CGVector(dx: -1, dy: 0), gap: 0, strength: 1.0, partnerRadius: 50)
+            ]
+        )
+        let equalLayout = BubbleCohesionGeometry.computeLayout(
+            bodies: [equalA, equalB],
+            bounds: screen,
+            cohesionEnabled: true
+        )
+        let equalPair = equalLayout.pairMenisci.first!
+        check(abs(equalPair.laplaceSag) < 1e-4 && equalPair.chordHalfWidth > 0.45 * 50 && equalPair.filletArc < 0.12,
+              "equal bubbles form a flat Plateau septum (laplaceSag=0, chord>0.45R, tight filletArc)")
+
+        let smallA = BubbleBody(
+            id: "aSmall",
+            position: CGPoint(x: 400, y: 400),
+            radius: 36,
+            neighborContacts: [
+                BubbleNeighborContact(partnerID: "bLarge", normal: CGVector(dx: 1, dy: 0), gap: 0, strength: 1.0, partnerRadius: 60)
+            ]
+        )
+        let largeB = BubbleBody(
+            id: "bLarge",
+            position: CGPoint(x: 496, y: 400),
+            radius: 60,
+            neighborContacts: [
+                BubbleNeighborContact(partnerID: "aSmall", normal: CGVector(dx: -1, dy: 0), gap: 0, strength: 1.0, partnerRadius: 36)
+            ]
+        )
+        let unequalLayout = BubbleCohesionGeometry.computeLayout(
+            bodies: [smallA, largeB],
+            bounds: screen,
+            cohesionEnabled: true
+        )
+        let unequalPair = unequalLayout.pairMenisci.first!
+        check(unequalPair.idA == "aSmall" && unequalPair.laplaceSag > 0 && unequalPair.filletArc < 0.12,
+              "unequal bubbles bow septum from smaller high-pressure bubble into larger bubble per Young-Laplace")
+
+        // MARK: Star Mode — Celestial Mass Hierarchy, Newtonian Gravity, Orbits & Renderer
+
+        // 1. DesktopDisplayMode.stars & StarSettings round-trip and legacy default fallback.
+        var starSettings = BubbleSettings.default
+        starSettings.displayMode = .stars
+        starSettings.star.gravityScale = 1.65
+        starSettings.star.orbitSpacingScale = 1.25
+        starSettings.star.showOrbitTrails = false
+        starSettings.star.showCelestialClass = true
+        starSettings.star.baseBodyDiameter = 98.0
+        starSettings.star.orbitTrailLength = 120
+        let encodedStarSettings = try! JSONEncoder().encode(starSettings)
+        let decodedStarSettings = try! JSONDecoder().decode(BubbleSettings.self, from: encodedStarSettings).clamped
+        check(decodedStarSettings.displayMode == .stars
+              && abs(decodedStarSettings.star.gravityScale - 1.65) < 1e-6
+              && abs(decodedStarSettings.star.orbitSpacingScale - 1.25) < 1e-6
+              && decodedStarSettings.star.showOrbitTrails == false
+              && decodedStarSettings.star.showCelestialClass == true
+              && abs(decodedStarSettings.star.baseBodyDiameter - 98.0) < 1e-6
+              && decodedStarSettings.star.orbitTrailLength == 120,
+              "DesktopDisplayMode.stars and StarSettings round-trip cleanly through JSON")
+
+        var outOfRangeStar = StarSettings.default
+        outOfRangeStar.orbitSpacingScale = 9.0
+        check(abs(outOfRangeStar.clamped.orbitSpacingScale - StarSettings.orbitSpacingScaleRange.upperBound) < 1e-6,
+              "StarSettings.orbitSpacingScale clamps safely to valid range")
+
+        let legacyNoStarSettings = try? JSONDecoder().decode(
+            BubbleSettings.self,
+            from: Data("{\"bubblesEnabled\":true}".utf8)
+        )
+        check(legacyNoStarSettings?.star == .default,
+              "legacy BubbleSettings JSON without star defaults to StarSettings.default")
+
+        // 2. Entry.celestialType persistence & invalid-string validation.
+        let starStore = temporaryStore()
+        let blackHoleTask = Entry(title: "Thesis Final", kind: .exam, date: DateText.day(.now), priority: .high, pinnedToDesktop: true, celestialType: CelestialBodyType.blackHole.rawValue)
+        check(starStore.save(blackHoleTask, replacing: nil), "saving entry with valid celestialType succeeds")
+        let reloadedStarStore = PlannerStore(storageURL: starStore.storageURL)
+        check(reloadedStarStore.entries.first?.resolvedCelestialOverride == .blackHole,
+              "celestialType persists and reloads cleanly from Planner.json")
+
+        starStore.setCelestialType(blackHoleTask.id, type: .nebula)
+        check(starStore.entries.first?.resolvedCelestialOverride == .nebula,
+              "setCelestialType updates override with undo support")
+        starStore.undo()
+        check(starStore.entries.first?.resolvedCelestialOverride == .blackHole,
+              "undo restores previous celestialType override")
+
+        let invalidCelestialURL = starStore.storageURL.deletingLastPathComponent().appending(path: "bad-celestial.json")
+        let badCelestialJSON = """
+        { "entries": [{ "id": "bad1", "title": "Oops", "celestialType": "deathStar" }] }
+        """
+        try! Data(badCelestialJSON.utf8).write(to: invalidCelestialURL)
+        let badCelestialStore = PlannerStore(storageURL: invalidCelestialURL)
+        check(badCelestialStore.message != nil && badCelestialStore.entries.isEmpty,
+              "PlannerStore rejects invalid celestialType raw values")
+
+        // 3. Strictly monotonic real-world & simulation mass order across all 13 celestial types.
+        let allCelestial = CelestialBodyType.allCases
+        var strictlyAscendingMass = allCelestial.count == 13
+        for idx in 1..<allCelestial.count {
+            if allCelestial[idx].realWorldMassSolar <= allCelestial[idx - 1].realWorldMassSolar
+                || allCelestial[idx].baseSimulationMass <= allCelestial[idx - 1].baseSimulationMass {
+                strictlyAscendingMass = false
+            }
+        }
+        check(strictlyAscendingMass,
+              "all 13 celestial body types are ordered strictly by ascending real-world and simulation mass")
+
+        // 4. CelestialMassResolver maps higher importance + closer due date to heavier celestial classes.
+        let refNow = DateText.parseDay("2026-12-19")!
+        let distantLow = Entry(title: "Read someday", kind: .study, date: "2027-02-20", priority: .normal)
+        let midTask = Entry(title: "Lab report", kind: .task, date: "2026-12-23", priority: .normal)
+        let urgentExam = Entry(title: "Final Exam", kind: .exam, date: "2026-12-18", priority: .high, tags: ["Summative"])
+        let mLow = CelestialMassResolver.resolvedMass(for: distantLow, now: refNow)
+        let mMid = CelestialMassResolver.resolvedMass(for: midTask, now: refNow)
+        let mHigh = CelestialMassResolver.resolvedMass(for: urgentExam, now: refNow)
+        check(mLow < mMid && mMid < mHigh,
+              "CelestialMassResolver assigns heavier mass to more important and nearer-due tasks")
+        check(CelestialMassResolver.autoType(for: distantLow, now: refNow).realWorldMassSolar
+              < CelestialMassResolver.autoType(for: urgentExam, now: refNow).realWorldMassSolar,
+              "autoType assigns a higher-mass celestial class to an overdue high-priority exam than a distant study session")
+
+        // 5. Newton's 3rd Law: exact equal-and-opposite gravitational force (m1*a1 + m2*a2 == 0).
+        let starBounds = CGRect(x: 0, y: 0, width: 1440, height: 900)
+        var pairWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "sun", position: CGPoint(x: 720, y: 450), mass: 320, radius: 48, celestialType: .blackHole),
+            StarBody(id: "earth", position: CGPoint(x: 980, y: 450), mass: 4, radius: 28, celestialType: .rockyPlanet)
+        ])
+        let accPair = pairWorld.computeAccelerations(positions: pairWorld.bodies.map(\.position), gravityScale: 1.0)
+        let f1x = pairWorld.bodies[0].mass * accPair[0].dx
+        let f2x = pairWorld.bodies[1].mass * accPair[1].dx
+        let f1y = pairWorld.bodies[0].mass * accPair[0].dy
+        let f2y = pairWorld.bodies[1].mass * accPair[1].dy
+        check(accPair[0].dx > 0 && accPair[1].dx < 0 && abs(f1x + f2x) < 1e-4 && abs(f1y + f2y) < 1e-4,
+              "Newtonian gravity obeys Newton's 3rd law with equal and opposite attraction")
+
+        // 6. Keplerian orbit stability & zero net momentum from arrangeInStableOrbits (pure symplectic, tidal=0).
+        pairWorld.arrangeInStableOrbits(bounds: starBounds, gravityScale: 1.0, enforceHierarchy: false)
+        let initMomentum = pairWorld.totalLinearMomentum
+        check(hypot(initMomentum.dx, initMomentum.dy) < 1e-3,
+              "arrangeInStableOrbits sets zero net linear momentum")
+
+        let initEnergy = pairWorld.totalMechanicalEnergy(gravityScale: 1.0)
+        let initRelVec = CGPoint(
+            x: pairWorld.bodies[1].position.x - pairWorld.bodies[0].position.x,
+            y: pairWorld.bodies[1].position.y - pairWorld.bodies[0].position.y
+        )
+        var prevAngle = atan2(initRelVec.y, initRelVec.x)
+        var totalSweep: CGFloat = 0
+        var maxEnergyDrift: CGFloat = 0
+        var allFiniteInside = true
+        var pureOrbitSettings = StarSettings.default
+        pureOrbitSettings.tidalCircularization = 0.0
+        for _ in 0..<420 { // 3.5 seconds at 120 Hz
+            pairWorld.step(dt: 1.0 / 120.0, bounds: starBounds, settings: pureOrbitSettings)
+            let b0 = pairWorld.bodies[0]
+            let b1 = pairWorld.bodies[1]
+            if !b0.position.x.isFinite || !b0.position.y.isFinite
+                || !b1.position.x.isFinite || !b1.position.y.isFinite
+                || !starBounds.contains(b0.position) || !starBounds.contains(b1.position) {
+                allFiniteInside = false
+            }
+            let curAngle = atan2(b1.position.y - b0.position.y, b1.position.x - b0.position.x)
+            var delta = curAngle - prevAngle
+            while delta > .pi { delta -= 2 * .pi }
+            while delta < -.pi { delta += 2 * .pi }
+            totalSweep += delta
+            prevAngle = curAngle
+
+            let eNow = pairWorld.totalMechanicalEnergy(gravityScale: 1.0)
+            let drift = abs(eNow - initEnergy) / max(abs(initEnergy), 1.0)
+            maxEnergyDrift = max(maxEnergyDrift, drift)
+        }
+        check(allFiniteInside && abs(totalSweep) > 1.1 && maxEnergyDrift < 0.02,
+              "lighter body orbits heavier body smoothly over 3.5 s with tight symplectic energy conservation (sweep=\(String(format: "%.2f", totalSweep)) rad, drift=\(String(format: "%.4f", maxEnergyDrift)))")
+
+        // 6b. 10-body system with Stability Triad (hierarchical mass + soft halo + tidal circularization) stays serene over 6 s.
+        let wideBounds = CGRect(x: 0, y: 0, width: 1440, height: 840)
+        let tenBodyTypes: [CelestialBodyType] = [
+            .redGiant, .redGiant, .neutronStar, .neutronStar, .mainSequenceStar,
+            .whiteDwarf, .whiteDwarf, .gasGiant, .rockyPlanet, .comet
+        ]
+        var tenWorld = StarPhysicsWorld(
+            bodies: tenBodyTypes.enumerated().map { idx, t in
+                StarBody(
+                    id: "body-\(idx)",
+                    position: CGPoint(x: 720, y: 420),
+                    mass: t.baseSimulationMass,
+                    radius: max(20, 28 * t.visualRadiusScale),
+                    celestialType: t
+                )
+            }
+        )
+        tenWorld.arrangeInStableOrbits(bounds: wideBounds, gravityScale: 1.0, spacingScale: 1.0, enforceHierarchy: true)
+        let primaryMassRatio = (tenWorld.bodies[0].mass + tenWorld.bodies[1].mass) / max(tenWorld.bodies[2].mass, 0.01)
+        var minPairGap: CGFloat = .infinity
+        for i in 0..<(tenWorld.bodies.count - 1) {
+            for j in (i + 1)..<tenWorld.bodies.count {
+                let a = tenWorld.bodies[i]
+                let b = tenWorld.bodies[j]
+                let gap = hypot(b.position.x - a.position.x, b.position.y - a.position.y) - (a.radius + b.radius)
+                minPairGap = min(minPairGap, gap)
+            }
+        }
+        let tenMomentum = tenWorld.totalLinearMomentum
+        var tenAllValid = true
+        let stableSettings = StarSettings.default
+        let initSatAngles = tenWorld.bodies.dropFirst(2).map { b in
+            atan2(b.position.y - wideBounds.midY, b.position.x - wideBounds.midX)
+        }
+        for _ in 0..<720 { // 6.0 s
+            tenWorld.step(dt: 1.0 / 120.0, bounds: wideBounds, settings: stableSettings)
+            for b in tenWorld.bodies {
+                if !b.position.x.isFinite || !b.position.y.isFinite || !wideBounds.contains(b.position) {
+                    tenAllValid = false
+                }
+            }
+        }
+        let tenBaryX = (tenWorld.bodies[0].position.x + tenWorld.bodies[1].position.x) * 0.5
+        let tenBaryY = (tenWorld.bodies[0].position.y + tenWorld.bodies[1].position.y) * 0.5
+        let baryDrift = hypot(tenBaryX - wideBounds.midX, tenBaryY - wideBounds.midY)
+        let movedAnySat = zip(initSatAngles, tenWorld.bodies.dropFirst(2)).contains { startA, b in
+            let endA = atan2(b.position.y - wideBounds.midY, b.position.x - wideBounds.midX)
+            return abs(endA - startA) > 0.35
+        }
+        check(tenWorld.bodies[0].isPrimary && tenWorld.bodies[1].isPrimary
+              && primaryMassRatio > 100.0 && minPairGap > 15.0 && hypot(tenMomentum.dx, tenMomentum.dy) < 1e-2
+              && tenAllValid && baryDrift < 15.0 && movedAnySat,
+              "10-body system with binary red-giant core stays calm & centered over 6 s (ratio=\(Int(primaryMassRatio))x, minGap=\(Int(minPairGap))pt, baryDrift=\(Int(baryDrift))pt)")
+
+        // 6c. Multi-System grouping, settings round-trip, zero inter-system gravity & rigid whole-system dragging.
+        var multiSettings = StarSettings.default
+        multiSettings.multiSystemEnabled = true
+        multiSettings.systemGrouping = .dueDate
+        multiSettings.tidalCircularization = 0.85
+        let encodedMulti = try! JSONEncoder().encode(multiSettings)
+        let decodedMulti = try! JSONDecoder().decode(StarSettings.self, from: encodedMulti).clamped
+        check(decodedMulti.multiSystemEnabled == true
+              && decodedMulti.systemGrouping == .dueDate
+              && abs(decodedMulti.tidalCircularization - 0.85) < 1e-6,
+              "StarSettings multi-system and tidalCircularization fields round-trip cleanly")
+
+        let physicsEntry = Entry(title: "Mechanics", kind: .exam, subject: "Physics", date: "2026-12-20", priority: .high, tags: ["Summative"])
+        let emptySubjectEntry = Entry(title: "Misc", kind: .task, subject: "", date: "", priority: .normal)
+        check(StarSystemGrouping.subject.group(for: physicsEntry).title == "Physics"
+              && StarSystemGrouping.subject.group(for: emptySubjectEntry).title == "General"
+              && StarSystemGrouping.priority.group(for: physicsEntry).title == "High Priority"
+              && StarSystemGrouping.priority.group(for: emptySubjectEntry).title == "Normal Priority"
+              && StarSystemGrouping.tag.group(for: physicsEntry).title == "Summative"
+              && StarSystemGrouping.tag.group(for: emptySubjectEntry).title == "Untagged"
+              && StarSystemGrouping.dueDate.group(for: physicsEntry, now: refNow).title == "Next 3 Days"
+              && StarSystemGrouping.dueDate.group(for: emptySubjectEntry, now: refNow).title == "No Due Date",
+              "StarSystemGrouping partitions entries accurately across subject, priority, tag, and dueDate")
+
+        var isolatedWorld = StarPhysicsWorld(
+            bodies: [
+                StarBody(id: "a1", systemID: "sysA", position: CGPoint(x: 300, y: 420), mass: 300, radius: 30, celestialType: .blackHole, trail: [CGPoint(x: 290, y: 420)]),
+                StarBody(id: "b1", systemID: "sysB", position: CGPoint(x: 310, y: 420), mass: 300, radius: 30, celestialType: .redGiant, trail: [CGPoint(x: 320, y: 420)])
+            ],
+            systems: [
+                StarSystemRegion(id: "sysA", title: "A", center: CGPoint(x: 300, y: 420), radiusX: 200, radiusY: 200, accentHex: "#FFA63B"),
+                StarSystemRegion(id: "sysB", title: "B", center: CGPoint(x: 310, y: 420), radiusX: 200, radiusY: 200, accentHex: "#FF5733")
+            ]
+        )
+        let isoAcc = isolatedWorld.computeAccelerations(positions: isolatedWorld.bodies.map(\.position), gravityScale: 1.0)
+        check(isoAcc[0] == .zero && isoAcc[1] == .zero,
+              "distinct star systems exert literally zero gravitational force on each other")
+
+        var isoNoTidal = StarSettings.default
+        isoNoTidal.tidalCircularization = 0.0
+        isolatedWorld.step(dt: 1.0 / 120.0, bounds: wideBounds, settings: isoNoTidal)
+        check(isolatedWorld.bodies[0].position == CGPoint(x: 300, y: 420)
+              && isolatedWorld.bodies[1].position == CGPoint(x: 310, y: 420),
+              "overlapping bodies in different star systems do not collide or deflect")
+
+        let dragApplied = isolatedWorld.translateSystem(id: "sysA", delta: CGVector(dx: 120, dy: -50), bounds: wideBounds)
+        check(abs(dragApplied.dx - 120) < 1e-3 && abs(dragApplied.dy + 50) < 1e-3
+              && isolatedWorld.bodies[0].position == CGPoint(x: 420, y: 370)
+              && isolatedWorld.bodies[0].trail.first == CGPoint(x: 410, y: 370)
+              && isolatedWorld.bodies[1].position == CGPoint(x: 310, y: 420),
+              "translateSystem moves a star system and its trails rigidly without affecting other systems")
+
+        // 6d. Visual hierarchy check: Red Dwarf < White Dwarf < Red Giant.
+        check(CelestialBodyType.whiteDwarf.visualRadiusScale > CelestialBodyType.redDwarf.visualRadiusScale
+              && CelestialBodyType.redGiant.visualRadiusScale > CelestialBodyType.whiteDwarf.visualRadiusScale,
+              "visualRadiusScale obeys mass hierarchy (redDwarf < whiteDwarf < redGiant)")
+
+        // 6e. Pure Newtonian Binary Star (K=2, tidal=0, enforceHierarchy=false).
+        var binaryWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "binA", position: CGPoint(x: 720, y: 420), mass: 200, radius: 26, celestialType: .whiteDwarf),
+            StarBody(id: "binB", position: CGPoint(x: 720, y: 420), mass: 200, radius: 26, celestialType: .whiteDwarf)
+        ])
+        binaryWorld.arrangeInStableOrbits(bounds: wideBounds, gravityScale: 1.0, spacingScale: 1.0, enforceHierarchy: false)
+        let binE0 = binaryWorld.totalMechanicalEnergy(gravityScale: 1.0)
+        var binPrevAngle = atan2(
+            binaryWorld.bodies[1].position.y - binaryWorld.bodies[0].position.y,
+            binaryWorld.bodies[1].position.x - binaryWorld.bodies[0].position.x
+        )
+        var binSweep: CGFloat = 0
+        var binMaxDrift: CGFloat = 0
+        for _ in 0..<420 { // 3.5 s
+            binaryWorld.step(dt: 1.0 / 120.0, bounds: wideBounds, settings: pureOrbitSettings)
+            let ang = atan2(
+                binaryWorld.bodies[1].position.y - binaryWorld.bodies[0].position.y,
+                binaryWorld.bodies[1].position.x - binaryWorld.bodies[0].position.x
+            )
+            var d = ang - binPrevAngle
+            while d > .pi { d -= 2 * .pi }
+            while d < -.pi { d += 2 * .pi }
+            binSweep += d
+            binPrevAngle = ang
+            let eNow = binaryWorld.totalMechanicalEnergy(gravityScale: 1.0)
+            binMaxDrift = max(binMaxDrift, abs(eNow - binE0) / max(abs(binE0), 1.0))
+        }
+        check(binaryWorld.bodies.allSatisfy { $0.isPrimary && $0.coreCount == 2 }
+              && abs(binSweep) > 1.0 && binMaxDrift < 0.01,
+              "equal-mass binary stars orbit their shared barycenter cleanly (sweep=\(String(format: "%.2f", binSweep)) rad, drift=\(String(format: "%.5f", binMaxDrift)))")
+
+        // 6f. Pure Newtonian Lagrange Equilateral Triple Star (K=3, tidal=0, enforceHierarchy=false).
+        var tripleWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "triA", position: CGPoint(x: 720, y: 420), mass: 180, radius: 24, celestialType: .whiteDwarf),
+            StarBody(id: "triB", position: CGPoint(x: 720, y: 420), mass: 180, radius: 24, celestialType: .whiteDwarf),
+            StarBody(id: "triC", position: CGPoint(x: 720, y: 420), mass: 180, radius: 24, celestialType: .whiteDwarf)
+        ])
+        tripleWorld.arrangeInStableOrbits(bounds: wideBounds, gravityScale: 1.0, spacingScale: 1.0, enforceHierarchy: false)
+        let triE0 = tripleWorld.totalMechanicalEnergy(gravityScale: 1.0)
+        var triMaxDrift: CGFloat = 0
+        for _ in 0..<420 { // 3.5 s
+            tripleWorld.step(dt: 1.0 / 120.0, bounds: wideBounds, settings: pureOrbitSettings)
+            let eNow = tripleWorld.totalMechanicalEnergy(gravityScale: 1.0)
+            triMaxDrift = max(triMaxDrift, abs(eNow - triE0) / max(abs(triE0), 1.0))
+        }
+        let d01 = hypot(tripleWorld.bodies[1].position.x - tripleWorld.bodies[0].position.x, tripleWorld.bodies[1].position.y - tripleWorld.bodies[0].position.y)
+        let d12 = hypot(tripleWorld.bodies[2].position.x - tripleWorld.bodies[1].position.x, tripleWorld.bodies[2].position.y - tripleWorld.bodies[1].position.y)
+        let d20 = hypot(tripleWorld.bodies[0].position.x - tripleWorld.bodies[2].position.x, tripleWorld.bodies[0].position.y - tripleWorld.bodies[2].position.y)
+        let avgSide = (d01 + d12 + d20) / 3.0
+        let maxSideErr = max(abs(d01 - avgSide), abs(d12 - avgSide), abs(d20 - avgSide)) / max(avgSide, 1.0)
+        check(tripleWorld.bodies.allSatisfy { $0.isPrimary && $0.coreCount == 3 }
+              && maxSideErr < 0.02 && triMaxDrift < 0.01,
+              "Lagrange triple stars maintain equilateral triangle symmetry (sideErr=\(String(format: "%.4f", maxSideErr)), drift=\(String(format: "%.5f", triMaxDrift)))")
+
+        // 6g. Circumbinary Multi-Star System (2 equal-mass primaries + 3 lighter satellites, tidal=1.0, 6 s).
+        var cbWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "cbP1", position: CGPoint(x: 720, y: 420), mass: 200, radius: 26, celestialType: .whiteDwarf),
+            StarBody(id: "cbP2", position: CGPoint(x: 720, y: 420), mass: 200, radius: 26, celestialType: .whiteDwarf),
+            StarBody(id: "cbS1", position: CGPoint(x: 720, y: 420), mass: 20, radius: 18, celestialType: .redDwarf),
+            StarBody(id: "cbS2", position: CGPoint(x: 720, y: 420), mass: 18, radius: 18, celestialType: .redDwarf),
+            StarBody(id: "cbS3", position: CGPoint(x: 720, y: 420), mass: 16, radius: 18, celestialType: .rockyPlanet)
+        ])
+        cbWorld.arrangeInStableOrbits(bounds: wideBounds, gravityScale: 1.0, spacingScale: 1.0, enforceHierarchy: true)
+        var cbMinGap: CGFloat = .infinity
+        for _ in 0..<720 { // 6.0 s
+            cbWorld.step(dt: 1.0 / 120.0, bounds: wideBounds, settings: stableSettings)
+            for i in 0..<(cbWorld.bodies.count - 1) {
+                for j in (i + 1)..<cbWorld.bodies.count {
+                    let a = cbWorld.bodies[i]
+                    let b = cbWorld.bodies[j]
+                    cbMinGap = min(cbMinGap, hypot(b.position.x - a.position.x, b.position.y - a.position.y) - (a.radius + b.radius))
+                }
+            }
+        }
+        let cbBary = CGPoint(
+            x: (cbWorld.bodies[0].position.x + cbWorld.bodies[1].position.x) * 0.5,
+            y: (cbWorld.bodies[0].position.y + cbWorld.bodies[1].position.y) * 0.5
+        )
+        let cbBaryDrift = hypot(cbBary.x - wideBounds.midX, cbBary.y - wideBounds.midY)
+        let cbCoreMarked = cbWorld.bodies[0].isPrimary && cbWorld.bodies[1].isPrimary
+            && cbWorld.bodies[0].coreCount == 2 && cbWorld.bodies[1].coreCount == 2
+            && !cbWorld.bodies[2].isPrimary && !cbWorld.bodies[3].isPrimary && !cbWorld.bodies[4].isPrimary
+        check(cbCoreMarked && cbBaryDrift < 10.0 && cbMinGap > 15.0,
+              "circumbinary system keeps binary barycenter centered with non-overlapping outer satellites (baryDrift=\(Int(cbBaryDrift))pt, minGap=\(Int(cbMinGap))pt)")
+
+        // 6h. Dense 12-body binary star system (matching user's live configuration) stays collision-free over 60 s.
+        let denseBounds = CGRect(x: 0, y: 0, width: 1470, height: 860)
+        let denseSpecs: [(id: String, type: CelestialBodyType, mass: CGFloat, radius: CGFloat)] = [
+            ("d0", .redGiant, 82.3, 44.4),
+            ("d1", .redGiant, 81.8, 44.3),
+            ("d2", .neutronStar, 54.3, 32.3),
+            ("d3", .neutronStar, 54.3, 32.3),
+            ("d4", .whiteDwarf, 20.0, 30.8),
+            ("d5", .whiteDwarf, 19.8, 30.6),
+            ("d6", .whiteDwarf, 19.8, 30.6),
+            ("d7", .whiteDwarf, 19.8, 30.6),
+            ("d8", .whiteDwarf, 19.8, 30.6),
+            ("d9", .whiteDwarf, 19.8, 30.6),
+            ("d10", .redDwarf, 11.8, 25.8),
+            ("d11", .redDwarf, 11.8, 25.7)
+        ]
+        var denseWorld = StarPhysicsWorld(
+            bodies: denseSpecs.map { s in
+                StarBody(id: s.id, position: CGPoint(x: denseBounds.midX, y: denseBounds.midY), mass: s.mass, rawMass: s.mass, radius: s.radius, celestialType: s.type)
+            }
+        )
+        var denseSettings = StarSettings.default
+        denseSettings.orbitSpacingScale = 1.1
+        denseSettings.tidalCircularization = 1.0
+        denseWorld.arrangeInStableOrbits(bounds: denseBounds, gravityScale: 1.0, spacingScale: 1.1, enforceHierarchy: true)
+        let denseInitSatAngles = denseWorld.bodies.filter { !$0.isPrimary }.map { b in
+            atan2(b.position.y - denseBounds.midY, b.position.x - denseBounds.midX)
+        }
+        var denseMinGap: CGFloat = .infinity
+        for _ in 0..<7200 { // 60.0 s at 120 Hz
+            denseWorld.step(dt: 1.0 / 120.0, bounds: denseBounds, settings: denseSettings)
+            for i in 0..<(denseWorld.bodies.count - 1) {
+                for j in (i + 1)..<denseWorld.bodies.count {
+                    let a = denseWorld.bodies[i]
+                    let b = denseWorld.bodies[j]
+                    let gap = hypot(b.position.x - a.position.x, b.position.y - a.position.y) - (a.radius + b.radius)
+                    denseMinGap = min(denseMinGap, gap)
+                }
+            }
+        }
+        let denseCore = denseWorld.bodies.filter(\.isPrimary)
+        let denseBary = CGPoint(
+            x: denseCore.reduce(CGFloat(0)) { $0 + $1.position.x } / CGFloat(max(1, denseCore.count)),
+            y: denseCore.reduce(CGFloat(0)) { $0 + $1.position.y } / CGFloat(max(1, denseCore.count))
+        )
+        let denseBaryDrift = hypot(denseBary.x - denseBounds.midX, denseBary.y - denseBounds.midY)
+        let denseMovedAllSats = zip(denseInitSatAngles, denseWorld.bodies.filter { !$0.isPrimary }).allSatisfy { startA, b in
+            let endA = atan2(b.position.y - denseBounds.midY, b.position.x - denseBounds.midX)
+            return abs(endA - startA) > 0.1
+        }
+        check(denseCore.count == 2 && denseCore.allSatisfy { $0.coreCount == 2 }
+              && denseMinGap > 10.0 && denseBaryDrift < 12.0 && denseMovedAllSats,
+              "12-body binary star system stays collision-free over 60 s (minGap=\(String(format: "%.1f", denseMinGap))pt, baryDrift=\(String(format: "%.1f", denseBaryDrift))pt)")
+
+        // 6i. Triple (K=3) and Quartet (K=4) multi-star cores with 8 satellites stay collision-free over 30 s.
+        for kCore in [3, 4] {
+            var kBodies: [StarBody] = []
+            for idx in 0..<kCore {
+                kBodies.append(StarBody(id: "k\(kCore)-p\(idx)", position: CGPoint(x: denseBounds.midX, y: denseBounds.midY), mass: 80.0, radius: 34.0, celestialType: .redGiant))
+            }
+            for idx in 0..<8 {
+                kBodies.append(StarBody(id: "k\(kCore)-s\(idx)", position: CGPoint(x: denseBounds.midX, y: denseBounds.midY), mass: 18.0 - CGFloat(idx), radius: 24.0, celestialType: .whiteDwarf))
+            }
+            var kWorld = StarPhysicsWorld(bodies: kBodies)
+            kWorld.arrangeInStableOrbits(bounds: denseBounds, gravityScale: 1.0, spacingScale: 1.1, enforceHierarchy: true)
+            var kMinGap: CGFloat = .infinity
+            for _ in 0..<3600 { // 30.0 s at 120 Hz
+                kWorld.step(dt: 1.0 / 120.0, bounds: denseBounds, settings: denseSettings)
+                for i in 0..<(kWorld.bodies.count - 1) {
+                    for j in (i + 1)..<kWorld.bodies.count {
+                        let a = kWorld.bodies[i]
+                        let b = kWorld.bodies[j]
+                        let gap = hypot(b.position.x - a.position.x, b.position.y - a.position.y) - (a.radius + b.radius)
+                        kMinGap = min(kMinGap, gap)
+                    }
+                }
+            }
+            let kPrimaries = kWorld.bodies.filter(\.isPrimary)
+            let kBary = CGPoint(
+                x: kPrimaries.reduce(CGFloat(0)) { $0 + $1.position.x } / CGFloat(max(1, kPrimaries.count)),
+                y: kPrimaries.reduce(CGFloat(0)) { $0 + $1.position.y } / CGFloat(max(1, kPrimaries.count))
+            )
+            let kBaryDrift = hypot(kBary.x - denseBounds.midX, kBary.y - denseBounds.midY)
+            check(kPrimaries.count == kCore && kPrimaries.allSatisfy { $0.coreCount == kCore }
+                  && kMinGap > 8.0 && kBaryDrift < 12.0,
+                  "K=\(kCore) multi-star system with 8 satellites stays collision-free over 30 s (minGap=\(String(format: "%.1f", kMinGap))pt, baryDrift=\(String(format: "%.1f", kBaryDrift))pt)")
+        }
+
+        // 6j. Drag-and-flick perturbation in 12-body binary system re-stabilizes cleanly with zero collisions in t=6..10 s.
+        var perturbWorld = StarPhysicsWorld(
+            bodies: denseSpecs.map { s in
+                StarBody(id: s.id, position: CGPoint(x: denseBounds.midX, y: denseBounds.midY), mass: s.mass, rawMass: s.mass, radius: s.radius, celestialType: s.type)
+            }
+        )
+        perturbWorld.arrangeInStableOrbits(bounds: denseBounds, gravityScale: 1.0, spacingScale: 1.1, enforceHierarchy: true)
+        if let dragTarget = perturbWorld.bodies.first(where: { !$0.isPrimary })?.id {
+            perturbWorld.beginDrag(id: dragTarget, at: CGPoint(x: denseBounds.midX + 200, y: denseBounds.midY), time: 0.0)
+            perturbWorld.drag(id: dragTarget, to: CGPoint(x: denseBounds.midX + 40, y: denseBounds.midY + 60), time: 0.02)
+            perturbWorld.drag(id: dragTarget, to: CGPoint(x: denseBounds.midX + 10, y: denseBounds.midY + 95), time: 0.04)
+            perturbWorld.endDrag(id: dragTarget, time: 0.04)
+        }
+        var postSettleMinGap: CGFloat = .infinity
+        for tick in 0..<1200 { // 10.0 s at 120 Hz
+            perturbWorld.step(dt: 1.0 / 120.0, bounds: denseBounds, settings: denseSettings)
+            if tick >= 720 { // final 4 seconds (t = 6..10 s)
+                for i in 0..<(perturbWorld.bodies.count - 1) {
+                    for j in (i + 1)..<perturbWorld.bodies.count {
+                        let a = perturbWorld.bodies[i]
+                        let b = perturbWorld.bodies[j]
+                        let gap = hypot(b.position.x - a.position.x, b.position.y - a.position.y) - (a.radius + b.radius)
+                        postSettleMinGap = min(postSettleMinGap, gap)
+                    }
+                }
+            }
+        }
+        check(postSettleMinGap > 10.0,
+              "12-body binary system re-stabilizes cleanly after drag-and-flick perturbation (t=6..10s minGap=\(String(format: "%.1f", postSettleMinGap))pt)")
+
+        // 7. Momentum conservation in elastic body-body collision (gravity disabled).
+        var collisionWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "cA", position: CGPoint(x: 400, y: 400), velocity: CGVector(dx: 220, dy: 0), mass: 20, radius: 40, celestialType: .whiteDwarf),
+            StarBody(id: "cB", position: CGPoint(x: 478, y: 400), velocity: CGVector(dx: -80, dy: 0), mass: 10, radius: 40, celestialType: .redDwarf)
+        ])
+        let pBefore = collisionWorld.totalLinearMomentum
+        var zeroGSettings = StarSettings.default
+        zeroGSettings.gravityScale = 0.0
+        zeroGSettings.tidalCircularization = 0.0
+        collisionWorld.step(dt: 1.0 / 120.0, bounds: starBounds, settings: zeroGSettings)
+        let pAfter = collisionWorld.totalLinearMomentum
+        check(abs(pAfter.dx - pBefore.dx) < 1e-2 && abs(pAfter.dy - pBefore.dy) < 1e-2
+              && collisionWorld.bodies[1].velocity.dx > collisionWorld.bodies[0].velocity.dx,
+              "elastic celestial collision conserves linear momentum and separates bodies")
+
+        // 8. Procedural CelestialRenderer produces valid premultiplied RGBA8 sprites for all 13 body types.
+        var allSpritesValid = true
+        for bodyType in CelestialBodyType.allCases {
+            let spec = CelestialRenderSpec(pixelSize: 96, type: bodyType, seed: 123, isHighlighted: false)
+            let buf = CelestialRenderer.renderBuffer(for: spec)
+            guard buf.count == 96 * 96 * 4 else { allSpritesValid = false; continue }
+            var nonEmpty = false
+            var idx = 0
+            while idx < buf.count {
+                let r = buf[idx], g = buf[idx + 1], b = buf[idx + 2], a = buf[idx + 3]
+                if r > a || g > a || b > a { allSpritesValid = false }
+                if a > 20 { nonEmpty = true }
+                idx += 4
+            }
+            if !nonEmpty || CelestialRenderer.image(for: spec) == nil {
+                allSpritesValid = false
+            }
+        }
+        check(allSpritesValid,
+              "CelestialRenderer synthesizes valid non-empty premultiplied RGBA8 CGImages for all 13 celestial types")
 
         print("\n\(passed)/\(passed + failed) checks passed")
         if failed > 0 { exit(1) }

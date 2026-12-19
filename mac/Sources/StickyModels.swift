@@ -8,6 +8,7 @@ import SwiftUI
 enum DesktopDisplayMode: String, Codable, CaseIterable, Identifiable {
     case bubbles
     case stickies
+    case stars
 
     var id: Self { self }
 
@@ -15,6 +16,7 @@ enum DesktopDisplayMode: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .bubbles: "Bubbles"
         case .stickies: "Stickies"
+        case .stars: "Stars"
         }
     }
 
@@ -22,6 +24,7 @@ enum DesktopDisplayMode: String, Codable, CaseIterable, Identifiable {
         switch self {
         case .bubbles: "circle.circle"
         case .stickies: "square.text.square"
+        case .stars: "sparkles"
         }
     }
 }

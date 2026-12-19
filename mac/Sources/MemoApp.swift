@@ -57,6 +57,7 @@ final class MemoAppDelegate: NSObject, NSApplicationDelegate {
 final class BubbleAppCoordinator: ObservableObject {
     let controller: BubbleDesktopController
     let stickyController: StickyDesktopController
+    let starController: StarDesktopController
     let stickyStateStore: StickyStateStore
     let tiltProvider: BubbleTiltProvider
     private let settingsStore: BubbleSettingsStore
@@ -78,10 +79,17 @@ final class BubbleAppCoordinator: ObservableObject {
             settingsStore: settingsStore,
             stickyStateStore: stickyState
         )
+        self.starController = StarDesktopController(
+            store: store,
+            settingsStore: settingsStore
+        )
         self.controller.openMainWindowHandler = { [weak self] in
             self?.openMainWindow()
         }
         self.stickyController.openMainWindowHandler = { [weak self] in
+            self?.openMainWindow()
+        }
+        self.starController.openMainWindowHandler = { [weak self] in
             self?.openMainWindow()
         }
     }
@@ -97,6 +105,7 @@ final class BubbleAppCoordinator: ObservableObject {
         tiltProvider.start()
         controller.start()
         stickyController.start()
+        starController.start()
     }
 
     func stop() {
@@ -104,12 +113,13 @@ final class BubbleAppCoordinator: ObservableObject {
         hasStarted = false
         controller.stop()
         stickyController.stop()
+        starController.stop()
     }
 
     func openMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
         if let existing = NSApp.windows.first(where: {
-            !($0 is BubbleStagePanel) && !($0 is StickyNotePanel) && $0.canBecomeMain
+            !($0 is BubbleStagePanel) && !($0 is BubbleDetailCardPanel) && !($0 is StickyNotePanel) && !($0 is StarStagePanel) && $0.canBecomeMain
         }) {
             if existing.isMiniaturized {
                 existing.deminiaturize(nil)
@@ -121,16 +131,18 @@ final class BubbleAppCoordinator: ObservableObject {
     }
 
     func consumePendingFocusEntryID() -> String? {
-        let id = controller.pendingFocusEntryID ?? stickyController.pendingFocusEntryID
+        let id = controller.pendingFocusEntryID ?? stickyController.pendingFocusEntryID ?? starController.pendingFocusEntryID
         controller.pendingFocusEntryID = nil
         stickyController.pendingFocusEntryID = nil
+        starController.pendingFocusEntryID = nil
         return id
     }
 
     func consumePendingOpenSettings() -> Bool {
-        let pending = controller.pendingOpenSettings || stickyController.pendingOpenSettings
+        let pending = controller.pendingOpenSettings || stickyController.pendingOpenSettings || starController.pendingOpenSettings
         controller.pendingOpenSettings = false
         stickyController.pendingOpenSettings = false
+        starController.pendingOpenSettings = false
         return pending
     }
 }
@@ -152,6 +164,10 @@ struct MemoApp: App {
         self.notifications = notifications
         let plannerStore = PlannerStore(notifications: notifications)
         let settingsStore = BubbleSettingsStore()
+        plannerStore.shouldMarkCompletedPinnedForPop = { [weak settingsStore] in
+            guard let s = settingsStore?.settings else { return false }
+            return s.bubblesEnabled && s.displayMode == .bubbles && s.woodenStickEnabled
+        }
         let tilt = BubbleTiltProvider()
         let coordinator = BubbleAppCoordinator(
             store: plannerStore,
@@ -214,25 +230,38 @@ struct MemoApp: App {
                 Divider()
                 Button("Notification Settings…") { notifications.openSystemSettings() }
                 Divider()
-                Button("Desktop Bubbles & Stickies…") {
+                Button("Desktop Bubbles, Stickies & Stars…") {
                     bubbleCoordinator.controller.openBubbleSettings()
                 }
                 .keyboardShortcut("b", modifiers: [.command, .shift])
-                Button(bubbleSettings.settings.displayMode == .stickies
-                       ? "Switch to Desktop Bubbles"
-                       : "Switch to Desktop Stickies") {
-                    bubbleSettings.update {
-                        $0.displayMode = ($0.displayMode == .stickies) ? .bubbles : .stickies
+                Menu("Desktop Mode") {
+                    ForEach(DesktopDisplayMode.allCases) { mode in
+                        Button {
+                            bubbleSettings.update { $0.displayMode = mode }
+                        } label: {
+                            HStack {
+                                Label(mode.title, systemImage: mode.symbol)
+                                if bubbleSettings.settings.displayMode == mode {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
                     }
                 }
-                Button(bubbleSettings.settings.displayMode == .stickies
-                       ? "Tidy Desktop Stickies"
-                       : "Tidy Desktop Bubbles") {
+                Button(tidyMenuTitle) {
                     NotificationCenter.default.post(name: BubbleAppNotification.arrangeBubbles, object: nil)
                 }
                 .keyboardShortcut("b", modifiers: [.command, .option])
                 .disabled(store.pinnedEntries.isEmpty || !bubbleSettings.settings.bubblesEnabled)
             }
+        }
+    }
+
+    private var tidyMenuTitle: String {
+        switch bubbleSettings.settings.displayMode {
+        case .bubbles: "Tidy Desktop Bubbles"
+        case .stickies: "Tidy Desktop Stickies"
+        case .stars: "Re-establish Star Orbits"
         }
     }
 

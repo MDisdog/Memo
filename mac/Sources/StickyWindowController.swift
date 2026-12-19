@@ -804,7 +804,7 @@ final class StickyDesktopController: NSObject, ObservableObject {
 
     private func hasVisibleMainWindow() -> Bool {
         NSApp.windows.contains { win in
-            !(win is BubbleStagePanel) && !(win is StickyNotePanel)
+            !(win is BubbleStagePanel) && !(win is StickyNotePanel) && !(win is StarStagePanel)
                 && win.canBecomeMain && (win.isVisible || win.isMiniaturized)
         }
     }
@@ -812,7 +812,7 @@ final class StickyDesktopController: NSObject, ObservableObject {
     private func activateMainMemoWindow() {
         NSApp.activate(ignoringOtherApps: true)
         for window in NSApp.windows
-        where !(window is BubbleStagePanel) && !(window is StickyNotePanel) && window.canBecomeMain {
+        where !(window is BubbleStagePanel) && !(window is StickyNotePanel) && !(window is StarStagePanel) && window.canBecomeMain {
             if window.isMiniaturized {
                 window.deminiaturize(nil)
             }
@@ -976,6 +976,15 @@ final class StickyDesktopController: NSObject, ObservableObject {
         switchItem.image = NSImage(systemSymbolName: "circle.circle", accessibilityDescription: nil)
         menu.addItem(switchItem)
 
+        let switchToStarsItem = NSMenuItem(
+            title: "Switch to Star Mode",
+            action: #selector(menuSwitchToStars(_:)),
+            keyEquivalent: ""
+        )
+        switchToStarsItem.target = self
+        switchToStarsItem.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
+        menu.addItem(switchToStarsItem)
+
         let unpinItem = NSMenuItem(
             title: "Unpin from Desktop",
             action: #selector(menuUnpinEntry(_:)),
@@ -1060,6 +1069,11 @@ final class StickyDesktopController: NSObject, ObservableObject {
     @objc private func menuSwitchToBubbles(_ sender: NSMenuItem) {
         flushPendingEdits()
         settingsStore.update { $0.displayMode = .bubbles }
+    }
+
+    @objc private func menuSwitchToStars(_ sender: NSMenuItem) {
+        flushPendingEdits()
+        settingsStore.update { $0.displayMode = .stars }
     }
 
     @objc private func menuUnpinEntry(_ sender: NSMenuItem) {

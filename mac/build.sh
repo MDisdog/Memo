@@ -37,12 +37,37 @@ xcrun swiftc "$swift_opt" -target "$arch-apple-macosx14.0" -module-cache-path "$
   -I"$source_dir/Vendor/box2d/include" \
   "$source_dir"/Sources/*.swift "$box2d_lib" -o "$app/Contents/MacOS/Memo"
 cp "$source_dir/Info.plist" "$app/Contents/Info.plist"
-if [[ -n "${MEMO_BUILD_VERSION:-}" ]]; then
-  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $MEMO_BUILD_VERSION" "$app/Contents/Info.plist"
+repo_root="$(cd "$source_dir/.." && pwd)"
+build_version="${MEMO_BUILD_VERSION:-}"
+commit_sha="${MEMO_COMMIT_SHA:-}"
+if git -C "$repo_root" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  is_dirty=0
+  if [[ -n "$(git -C "$repo_root" status --porcelain)" ]]; then
+    is_dirty=1
+  fi
+  if [[ -z "$build_version" ]]; then
+    plist_build="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$source_dir/Info.plist")"
+    commit_count="$(git -C "$repo_root" rev-list --count HEAD)"
+    computed_build=$(( commit_count + 100 + is_dirty ))
+    if [[ "$plist_build" -gt "$computed_build" ]]; then
+      build_version="$plist_build"
+    else
+      build_version="$computed_build"
+    fi
+  fi
+  if [[ -z "$commit_sha" ]]; then
+    commit_sha="$(git -C "$repo_root" rev-parse --short HEAD)"
+    if [[ "$is_dirty" -eq 1 ]]; then
+      commit_sha="${commit_sha}-dirty"
+    fi
+  fi
 fi
-if [[ -n "${MEMO_COMMIT_SHA:-}" ]]; then
-  /usr/libexec/PlistBuddy -c "Set :MemoCommitSHA $MEMO_COMMIT_SHA" "$app/Contents/Info.plist" 2>/dev/null \
-    || /usr/libexec/PlistBuddy -c "Add :MemoCommitSHA string $MEMO_COMMIT_SHA" "$app/Contents/Info.plist"
+if [[ -n "$build_version" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $build_version" "$app/Contents/Info.plist"
+fi
+if [[ -n "$commit_sha" ]]; then
+  /usr/libexec/PlistBuddy -c "Set :MemoCommitSHA $commit_sha" "$app/Contents/Info.plist" 2>/dev/null \
+    || /usr/libexec/PlistBuddy -c "Add :MemoCommitSHA string $commit_sha" "$app/Contents/Info.plist"
 fi
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"

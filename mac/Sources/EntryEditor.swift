@@ -34,6 +34,7 @@ struct EntryEditor: View {
     @State private var addingTag = false
     @State private var pinnedToDesktop = false
     @State private var bubbleColorHex: String?
+    @State private var celestialType: CelestialBodyType?
 
     init(request: EditorRequest, store: PlannerStore,
          bubbleSettings: BubbleSettingsStore? = nil,
@@ -72,6 +73,7 @@ struct EntryEditor: View {
         } ?? "")
         _pinnedToDesktop = State(initialValue: entry.pinnedToDesktop == true)
         _bubbleColorHex = State(initialValue: BubbleColor.normalize(entry.bubbleColorHex))
+        _celestialType = State(initialValue: entry.resolvedCelestialOverride)
     }
 
     private var title: String { entry.title.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -537,86 +539,148 @@ struct EntryEditor: View {
 
     /// Pin-to-desktop toggle, inline color swatch selector, and live desktop preview.
     private var desktopBubble: some View {
-        let isStickyMode = bubbleSettings?.settings.displayMode == .stickies
+        let mode = bubbleSettings?.settings.displayMode ?? .bubbles
+        let isStickyMode = mode == .stickies
+        let isStarMode = mode == .stars
         let swatches = isStickyMode ? StickyColor.swatches : BubbleColor.swatches
         let fallbackHex = isStickyMode
             ? (bubbleSettings?.settings.sticky.defaultColorHex ?? StickyColor.defaultHex)
             : (bubbleSettings?.settings.defaultColorHex ?? BubbleColor.defaultHex)
+        let modeDescription: String = switch mode {
+        case .stickies: "Displays as a customizable sticky note on your desktop while open."
+        case .stars: "Displays as a celestial body obeying gravity & orbits on your desktop while open."
+        case .bubbles: "Displays as a floating translucent bubble on your desktop while open."
+        }
 
         return VStack(alignment: .leading, spacing: 10) {
             Toggle(isOn: $pinnedToDesktop) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Pin to desktop")
-                    Text(isStickyMode
-                         ? "Displays as a customizable sticky note on your desktop while open."
-                         : "Displays as a floating translucent bubble on your desktop while open.")
+                    Text(modeDescription)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .toggleStyle(.switch)
-            .accessibilityHint(isStickyMode
-                               ? "Shows this entry as a sticky note on the desktop"
-                               : "Shows this entry as a floating bubble on the desktop")
+            .accessibilityHint(modeDescription)
 
             if pinnedToDesktop {
-                HStack(spacing: 8) {
-                    Text("Color")
-                        .font(.caption.weight(.medium))
-                        .foregroundStyle(.secondary)
-                    Button {
-                        bubbleColorHex = nil
-                    } label: {
-                        Text("Default")
-                            .font(.caption2.weight(.medium))
-                            .padding(.horizontal, 7)
-                            .padding(.vertical, 3)
-                            .background(
-                                bubbleColorHex == nil ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05),
-                                in: Capsule()
-                            )
-                            .overlay(
-                                Capsule().strokeBorder(
-                                    bubbleColorHex == nil ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.12)
+                if isStarMode {
+                    starAppearancePicker
+                } else {
+                    HStack(spacing: 8) {
+                        Text("Color")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                        Button {
+                            bubbleColorHex = nil
+                        } label: {
+                            Text("Default")
+                                .font(.caption2.weight(.medium))
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(
+                                    bubbleColorHex == nil ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05),
+                                    in: Capsule()
                                 )
-                            )
-                    }
-                    .buttonStyle(.plain)
+                                .overlay(
+                                    Capsule().strokeBorder(
+                                        bubbleColorHex == nil ? Color.accentColor.opacity(0.45) : Color.primary.opacity(0.12)
+                                    )
+                                )
+                        }
+                        .buttonStyle(.plain)
 
-                    ForEach(swatches) { swatch in
-                        swatchButton(
-                            hex: swatch.hex,
-                            label: swatch.name,
-                            size: 18,
-                            isSelected: bubbleColorHex == swatch.hex
-                        ) {
-                            bubbleColorHex = swatch.hex
+                        ForEach(swatches) { swatch in
+                            swatchButton(
+                                hex: swatch.hex,
+                                label: swatch.name,
+                                size: 18,
+                                isSelected: bubbleColorHex == swatch.hex
+                            ) {
+                                bubbleColorHex = swatch.hex
+                            }
+                        }
+
+                        ColorPicker(
+                            "",
+                            selection: Binding(
+                                get: { BubbleColor.color(bubbleColorHex ?? fallbackHex) },
+                                set: { picked in
+                                    if let hex = BubbleColor.hex(from: picked) {
+                                        bubbleColorHex = hex
+                                    }
+                                }
+                            ),
+                            supportsOpacity: false
+                        )
+                        .labelsHidden()
+                        .help("Choose any custom desktop color")
+                    }
+
+                    if let bubbleSettings {
+                        if isStickyMode {
+                            StickyPreviewBadge(entry: previewEntry, settings: bubbleSettings.settings)
+                        } else {
+                            BubblePreviewBadge(entry: previewEntry, settings: bubbleSettings.settings)
                         }
                     }
-
-                    ColorPicker(
-                        "",
-                        selection: Binding(
-                            get: { BubbleColor.color(bubbleColorHex ?? fallbackHex) },
-                            set: { picked in
-                                if let hex = BubbleColor.hex(from: picked) {
-                                    bubbleColorHex = hex
-                                }
-                            }
-                        ),
-                        supportsOpacity: false
-                    )
-                    .labelsHidden()
-                    .help("Choose any custom desktop color")
                 }
+            }
+        }
+    }
 
-                if let bubbleSettings {
-                    if isStickyMode {
-                        StickyPreviewBadge(entry: previewEntry, settings: bubbleSettings.settings)
-                    } else {
-                        BubblePreviewBadge(entry: previewEntry, settings: bubbleSettings.settings)
+    private var starAppearancePicker: some View {
+        let autoResolved = CelestialMassResolver.autoType(for: previewEntry)
+        let activeType = celestialType ?? autoResolved
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                Text("Celestial body")
+                    .font(.caption.weight(.medium))
+                    .foregroundStyle(.secondary)
+                Picker("Celestial body", selection: $celestialType) {
+                    Text("Auto (\(autoResolved.title) · \(autoResolved.chineseName))")
+                        .tag(Optional<CelestialBodyType>.none)
+                    Divider()
+                    ForEach(CelestialBodyType.allCases) { body in
+                        Text("\(body.title) (\(body.chineseName) · \(body.realWorldMassLabel))")
+                            .tag(Optional(body))
                     }
+                }
+                .labelsHidden()
+            }
+
+            HStack(spacing: 12) {
+                ZStack {
+                    CosmicPreviewBackdrop()
+                    StarFaceView(
+                        entry: previewEntry,
+                        type: activeType,
+                        diameter: 46,
+                        showTitle: false,
+                        seed: StarMetrics.deterministicSeed(for: entry.id)
+                    )
+                }
+                .frame(width: 82, height: 82)
+                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                        .strokeBorder(.quaternary, lineWidth: 1)
+                )
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(activeType.displayName)
+                        .font(.callout.weight(.semibold))
+                    Text("Real-world mass: \(activeType.realWorldMassLabel)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Text(celestialType == nil
+                         ? "Auto-assigned by priority and due date — more urgent tasks become heavier bodies."
+                         : "Custom appearance override. Switch back to Auto to match real-world mass by urgency.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
         }
@@ -633,6 +697,7 @@ struct EntryEditor: View {
         let tags = selectedTags
         probe.tags = tags.isEmpty ? nil : tags
         probe.bubbleColorHex = bubbleColorHex
+        probe.celestialType = celestialType?.rawValue
         return probe
     }
 
@@ -674,6 +739,7 @@ struct EntryEditor: View {
         updated.notes = entry.notes.trimmingCharacters(in: .whitespacesAndNewlines)
         updated.pinnedToDesktop = pinnedToDesktop ? true : nil
         updated.bubbleColorHex = BubbleColor.normalize(bubbleColorHex)
+        updated.celestialType = celestialType?.rawValue
         updated.sample = false
         if store.save(updated, replacing: request.editing ? entry.id : nil) {
             onSave(updated)

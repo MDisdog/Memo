@@ -98,6 +98,98 @@ enum BubbleColor {
     }
 }
 
+// MARK: - Bubble Visible Fields Customization
+
+/// Controls which metadata fields appear directly on the desktop bubble surface.
+/// All optional details default to `false` so bubbles stay clean (task title only)
+/// until short-clicked to open the locked detail card.
+struct BubbleDisplayFields: Codable, Equatable {
+    var showSubject: Bool = false
+    var showDueDate: Bool = false
+    var showPriority: Bool = false
+    var showTags: Bool = false
+
+    static let `default` = BubbleDisplayFields()
+
+    init(
+        showSubject: Bool = false,
+        showDueDate: Bool = false,
+        showPriority: Bool = false,
+        showTags: Bool = false
+    ) {
+        self.showSubject = showSubject
+        self.showDueDate = showDueDate
+        self.showPriority = showPriority
+        self.showTags = showTags
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case showSubject
+        case showDueDate
+        case showPriority
+        case showTags
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        showSubject = try container.decodeIfPresent(Bool.self, forKey: .showSubject) ?? false
+        showDueDate = try container.decodeIfPresent(Bool.self, forKey: .showDueDate) ?? false
+        showPriority = try container.decodeIfPresent(Bool.self, forKey: .showPriority) ?? false
+        showTags = try container.decodeIfPresent(Bool.self, forKey: .showTags) ?? false
+    }
+}
+
+// MARK: - Bubble Detail Card Placement
+
+enum BubbleCardPlacement {
+    /// Computes an on-screen frame (`+y` up in Cocoa desktop coordinates) beside the inspected bubble,
+    /// preferring right, then left, then below/above, and clamping strictly inside `bounds` with `margin`.
+    static func cardFrame(
+        bubbleCenter: CGPoint,
+        bubbleRadius: CGFloat,
+        cardSize: CGSize,
+        bounds: CGRect,
+        gap: CGFloat = 12.0,
+        margin: CGFloat = 12.0
+    ) -> CGRect {
+        let safeRect = bounds.insetBy(dx: margin, dy: margin)
+        let maxW = max(120.0, safeRect.width)
+        let maxH = max(90.0, safeRect.height)
+        let w = min(max(cardSize.width, 120.0), maxW)
+        let h = min(max(cardSize.height, 90.0), maxH)
+
+        let rightX = bubbleCenter.x + bubbleRadius + gap
+        let leftX = bubbleCenter.x - bubbleRadius - gap - w
+
+        let x: CGFloat
+        var y: CGFloat
+
+        if rightX + w <= safeRect.maxX {
+            x = rightX
+            y = bubbleCenter.y - h * 0.5
+        } else if leftX >= safeRect.minX {
+            x = leftX
+            y = bubbleCenter.y - h * 0.5
+        } else {
+            let centeredX = bubbleCenter.x - w * 0.5
+            x = min(max(centeredX, safeRect.minX), max(safeRect.minX, safeRect.maxX - w))
+            let belowY = bubbleCenter.y - bubbleRadius - gap - h
+            let aboveY = bubbleCenter.y + bubbleRadius + gap
+            if belowY >= safeRect.minY {
+                y = belowY
+            } else if aboveY + h <= safeRect.maxY {
+                y = aboveY
+            } else {
+                y = bubbleCenter.y - h * 0.5
+            }
+        }
+
+        let clampedX = min(max(x, safeRect.minX), max(safeRect.minX, safeRect.maxX - w))
+        let clampedY = min(max(y, safeRect.minY), max(safeRect.minY, safeRect.maxY - h))
+        return CGRect(x: clampedX, y: clampedY, width: w, height: h)
+    }
+}
+
 // MARK: - Global Desktop Bubble Settings
 
 /// Global preferences for Desktop Bubbles, persisted separately from `Planner.json`
@@ -114,6 +206,7 @@ struct BubbleSettings: Codable, Equatable {
     var physicsEnabled: Bool = true
     var gravityEnabled: Bool = true
     var preferVirtualTilt: Bool = false
+    var woodenStickEnabled: Bool = true
 
     // Layering preference — desktop icon layer by default, optional float above windows
     var floatAboveWindows: Bool = false
@@ -122,6 +215,7 @@ struct BubbleSettings: Codable, Equatable {
     var defaultColorHex: String = BubbleColor.defaultHex
     var opacity: Double = 0.20          // clamped to 0.05 ... 0.95
     var baseDiameter: Double = 104.0    // clamped to 72.0 ... 168.0
+    var bubbleDisplay: BubbleDisplayFields = .default
 
     // Virtual 2D tilt vector in screen coordinates (+x right, +y up).
     // (0, 0) represents a level Mac resting flat (weightless until tilted).
@@ -130,6 +224,9 @@ struct BubbleSettings: Codable, Equatable {
 
     // Desktop Stickies mode preferences
     var sticky: StickySettings = .default
+
+    // Star Mode preferences
+    var star: StarSettings = .default
 
     static let `default` = BubbleSettings()
     static let opacityRange: ClosedRange<Double> = 0.05...0.95
@@ -146,13 +243,16 @@ struct BubbleSettings: Codable, Equatable {
         case physicsEnabled
         case gravityEnabled
         case preferVirtualTilt
+        case woodenStickEnabled
         case floatAboveWindows
         case defaultColorHex
         case opacity
         case baseDiameter
+        case bubbleDisplay
         case virtualTiltX
         case virtualTiltY
         case sticky
+        case star
     }
 
     init(from decoder: Decoder) throws {
@@ -166,13 +266,16 @@ struct BubbleSettings: Codable, Equatable {
         physicsEnabled = try container.decodeIfPresent(Bool.self, forKey: .physicsEnabled) ?? d.physicsEnabled
         gravityEnabled = try container.decodeIfPresent(Bool.self, forKey: .gravityEnabled) ?? d.gravityEnabled
         preferVirtualTilt = try container.decodeIfPresent(Bool.self, forKey: .preferVirtualTilt) ?? d.preferVirtualTilt
+        woodenStickEnabled = try container.decodeIfPresent(Bool.self, forKey: .woodenStickEnabled) ?? d.woodenStickEnabled
         floatAboveWindows = try container.decodeIfPresent(Bool.self, forKey: .floatAboveWindows) ?? d.floatAboveWindows
         defaultColorHex = try container.decodeIfPresent(String.self, forKey: .defaultColorHex) ?? d.defaultColorHex
         opacity = try container.decodeIfPresent(Double.self, forKey: .opacity) ?? d.opacity
         baseDiameter = try container.decodeIfPresent(Double.self, forKey: .baseDiameter) ?? d.baseDiameter
+        bubbleDisplay = try container.decodeIfPresent(BubbleDisplayFields.self, forKey: .bubbleDisplay) ?? d.bubbleDisplay
         virtualTiltX = try container.decodeIfPresent(Double.self, forKey: .virtualTiltX) ?? d.virtualTiltX
         virtualTiltY = try container.decodeIfPresent(Double.self, forKey: .virtualTiltY) ?? d.virtualTiltY
         sticky = try container.decodeIfPresent(StickySettings.self, forKey: .sticky) ?? d.sticky
+        star = try container.decodeIfPresent(StarSettings.self, forKey: .star) ?? d.star
     }
 
     /// Sanitizes all numeric and color fields into valid ranges.
@@ -199,6 +302,7 @@ struct BubbleSettings: Codable, Equatable {
         copy.virtualTiltX = tx
         copy.virtualTiltY = ty
         copy.sticky = sticky.clamped
+        copy.star = star.clamped
         return copy
     }
 

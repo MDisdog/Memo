@@ -15,6 +15,9 @@ xcrun swiftc -O -target "$arch-apple-macosx14.0" \
   "$source_dir/Sources/PlannerNotifications.swift" \
   "$source_dir/Sources/BubbleModels.swift" \
   "$source_dir/Sources/StickyModels.swift" \
+  "$source_dir/Sources/StarModels.swift" \
+  "$source_dir/Sources/StarPhysics.swift" \
+  "$source_dir/Sources/StarRenderer.swift" \
   "$source_dir/Sources/BubblePhysics.swift" \
   "$source_dir/Sources/BubbleCohesionGeometry.swift" \
   "$source_dir/Sources/BubbleOpticsRenderer.swift" \

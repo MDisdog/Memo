@@ -181,13 +181,34 @@ final class BubbleDesktopController: NSObject, ObservableObject {
 
     private var dragGrabOffset: CGSize = .zero
     private var dragAccumulatedTravel: CGFloat = 0
+    private var dragStartTime: TimeInterval = 0
+    private var dragStartCursor: CGPoint = .zero
     private var isRunning = false
+
+    private var inspectedEntryID: String?
+    private var detailCardPanel: BubbleDetailCardPanel?
+    private var detailCardViewModel: BubbleDetailCardViewModel?
+    private var detailCardHostingView: NSHostingView<BubbleDetailCardView>?
+    private var cardDismissGlobalMonitor: Any?
+    private var cardDismissLocalMonitor: Any?
 
     private var stick = WoodenStickModel()
     private var isHoveringStick = false
     private var popBursts: [BubblePopBurst] = []
 
     var isChargingStick: Bool { stick.isCharging }
+
+    private var activeBubbleEntries: [Entry] {
+        settingsStore.settings.woodenStickEnabled ? store.desktopBubbleEntries : store.pinnedEntries
+    }
+
+    private var pierceableEntryIDs: Set<String> {
+        settingsStore.settings.woodenStickEnabled ? Set(store.pendingPopEntries.map(\.id)) : []
+    }
+
+    private var isStickVisible: Bool {
+        settingsStore.settings.woodenStickEnabled && (!pierceableEntryIDs.isEmpty || stick.isAnimating)
+    }
 
     /// Reopens the main Memo window when it was closed by the user.
     var openMainWindowHandler: (() -> Void)?
@@ -213,6 +234,12 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         }
         if let localMouseMonitor {
             NSEvent.removeMonitor(localMouseMonitor)
+        }
+        if let cardDismissGlobalMonitor {
+            NSEvent.removeMonitor(cardDismissGlobalMonitor)
+        }
+        if let cardDismissLocalMonitor {
+            NSEvent.removeMonitor(cardDismissLocalMonitor)
         }
     }
 
@@ -395,13 +422,18 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         let stageOrigin = stageFrame(for: bounds).origin
         let stage = ensureStagePanel(bounds: bounds, windowLevel: desiredWindowLevel(for: settings))
 
-        let pinned = store.pinnedEntries
+        let pinned = activeBubbleEntries
         let activeIDs = Set(pinned.map(\.id))
         for existingID in Array(itemViews.keys) where !activeIDs.contains(existingID) {
             removeBubbleItem(id: existingID)
         }
 
-        stick.syncIdlePose(bounds: bounds)
+        if isStickVisible {
+            stick.syncIdlePose(bounds: bounds)
+        } else {
+            stick = WoodenStickModel()
+            isHoveringStick = false
+        }
 
         if pinned.isEmpty {
             updateCohesionAndStickOverlays(
@@ -412,7 +444,7 @@ final class BubbleDesktopController: NSObject, ObservableObject {
                 settings: settings
             )
             refreshHoverAndPassThrough()
-            if stick.isAnimating || !popBursts.isEmpty {
+            if isStickVisible || !popBursts.isEmpty {
                 ensureSimulationRunning()
             } else {
                 stopSimulationLoop()
@@ -490,12 +522,14 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         )
 
         world.wakeAll()
+        syncDetailCardIfNeeded()
         refreshHoverAndPassThrough()
         ensureSimulationRunning()
     }
 
     /// Tidies all active desktop bubbles into a clean top-right cascade.
     func arrangeBubblesNeatly() {
+        dismissDetailCard()
         let bounds = desktopBounds
         let stageOrigin = stageFrame(for: bounds).origin
         var placed: [BubbleBody] = []
@@ -503,7 +537,7 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
-        for (idx, entry) in store.pinnedEntries.enumerated() {
+        for (idx, entry) in activeBubbleEntries.enumerated() {
             guard var body = world.body(id: entry.id) else { continue }
             let pos = BubblePhysicsWorld.restingPosition(
                 index: idx,
@@ -575,8 +609,12 @@ final class BubbleDesktopController: NSObject, ObservableObject {
             squish: 0,
             impactSquish: 0,
             impactAngle: 0,
+            impactNormal: .zero,
             isDragging: false,
-            isHovered: false
+            isHovered: false,
+            isSelected: inspectedEntryID == entry.id,
+            isPendingPop: entry.isPendingBubblePop,
+            displayFields: settings.bubbleDisplay
         )
 
         let item = BubbleItemView(state: initialState, entryID: entry.id)
@@ -589,6 +627,9 @@ final class BubbleDesktopController: NSObject, ObservableObject {
     }
 
     private func removeBubbleItem(id: String) {
+        if inspectedEntryID == id {
+            dismissDetailCard()
+        }
         if let body = world.body(id: id) {
             savedCenters[id] = body.position
             Self.persistCenters(savedCenters)
@@ -602,6 +643,7 @@ final class BubbleDesktopController: NSObject, ObservableObject {
     }
 
     private func tearDownAllItems() {
+        dismissDetailCard()
         for id in Array(itemViews.keys) {
             removeBubbleItem(id: id)
         }
@@ -621,6 +663,7 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         settings: BubbleSettings
     ) {
         let isHovered = (hoveredID == entry.id)
+        let isSelected = (inspectedEntryID == entry.id)
         let renderState = BubbleRenderState(
             entry: entry,
             colorHex: colorHex,
@@ -630,8 +673,12 @@ final class BubbleDesktopController: NSObject, ObservableObject {
             squish: body.squish,
             impactSquish: body.impactSquish,
             impactAngle: body.impactAngle,
+            impactNormal: body.impactNormal,
             isDragging: body.isDragging,
-            isHovered: isHovered
+            isHovered: isHovered,
+            isSelected: isSelected,
+            isPendingPop: entry.isPendingBubblePop,
+            displayFields: settings.bubbleDisplay
         )
 
         if let item = itemViews[entry.id] {
@@ -652,6 +699,7 @@ final class BubbleDesktopController: NSObject, ObservableObject {
                 squish: body.squish,
                 impactSquish: body.impactSquish,
                 impactAngle: body.impactAngle,
+                impactNormal: body.impactNormal,
                 isDragging: body.isDragging,
                 isHovered: isHovered,
                 lightShift: shift
@@ -688,7 +736,7 @@ final class BubbleDesktopController: NSObject, ObservableObject {
     }
 
     func isPointOnWoodenStick(stagePoint: NSPoint) -> Bool {
-        guard let panel = stagePanel else { return false }
+        guard isStickVisible, let panel = stagePanel else { return false }
         let screenPt = CGPoint(
             x: stagePoint.x + panel.frame.origin.x,
             y: stagePoint.y + panel.frame.origin.y
@@ -711,7 +759,7 @@ final class BubbleDesktopController: NSObject, ObservableObject {
 
         let bounds = desktopBounds
         let screenCursor = cursorLocationProvider()
-        let onStick = stick.contains(screenPoint: screenCursor, in: bounds)
+        let onStick = isStickVisible && stick.contains(screenPoint: screenCursor, in: bounds)
         if isHoveringStick != onStick {
             isHoveringStick = onStick
             updateStickOverlay(stage: stage, bounds: bounds, stageOrigin: stageFrame(for: bounds).origin)
@@ -777,7 +825,7 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         guard isRunning,
               settingsStore.settings.bubblesEnabled,
               settingsStore.settings.displayMode == .bubbles,
-              (!itemViews.isEmpty || stick.isAnimating || !popBursts.isEmpty) else {
+              (!itemViews.isEmpty || isStickVisible || !popBursts.isEmpty) else {
             stopSimulationLoop()
             return
         }
@@ -828,7 +876,8 @@ final class BubbleDesktopController: NSObject, ObservableObject {
     }
 
     private func advanceSimulation(timestamp: TimeInterval, nominalDt: TimeInterval) {
-        guard isRunning, (!itemViews.isEmpty || stick.isAnimating || !popBursts.isEmpty) else {
+        let stickActive = isStickVisible && stick.isAnimating
+        guard isRunning, (!itemViews.isEmpty || stickActive || !popBursts.isEmpty) else {
             stopSimulationLoop()
             return
         }
@@ -855,13 +904,19 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         // Sample freshest cursor position right before stepping physics so drag + meniscus stay frame-locked
         if let dragID = activeDragID, let dragBody = world.body(id: dragID), dragBody.isDragging {
             let cursor = cursorLocationProvider()
-            let rawCenter = CGPoint(
-                x: cursor.x + dragGrabOffset.width,
-                y: cursor.y + dragGrabOffset.height
-            )
-            let clampedCenter = clampCenter(rawCenter, radius: dragBody.radius, bounds: bounds)
-            dragAccumulatedTravel += hypot(clampedCenter.x - dragBody.position.x, clampedCenter.y - dragBody.position.y)
-            world.drag(id: dragID, to: clampedCenter, time: CACurrentMediaTime())
+            let cursorDist = hypot(cursor.x - dragStartCursor.x, cursor.y - dragStartCursor.y)
+            if dragID != inspectedEntryID || cursorDist >= 5.0 {
+                if inspectedEntryID == dragID {
+                    dismissDetailCard()
+                }
+                let rawCenter = CGPoint(
+                    x: cursor.x + dragGrabOffset.width,
+                    y: cursor.y + dragGrabOffset.height
+                )
+                let clampedCenter = clampCenter(rawCenter, radius: dragBody.radius, bounds: bounds)
+                dragAccumulatedTravel += hypot(clampedCenter.x - dragBody.position.x, clampedCenter.y - dragBody.position.y)
+                world.drag(id: dragID, to: clampedCenter, time: CACurrentMediaTime())
+            }
         }
 
         if !world.bodies.isEmpty {
@@ -952,6 +1007,7 @@ final class BubbleDesktopController: NSObject, ObservableObject {
                 squish: body.squish,
                 impactSquish: body.impactSquish,
                 impactAngle: body.impactAngle,
+                impactNormal: body.impactNormal,
                 isDragging: body.isDragging,
                 isHovered: isHovered,
                 meniscusStretch: visualLayout?.stretchVector ?? .zero,
@@ -964,55 +1020,75 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         CATransaction.commit()
 
         // Step wooden stick & pop bursts
-        let stickEvent = stick.step(
-            dt: frameDt,
-            now: CACurrentMediaTime(),
-            bounds: bounds,
-            bodies: world.bodies
-        )
-        switch stickEvent {
-        case .none:
-            break
-        case .armed:
-            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
-        case .pierced(let entryID, _, let impactDirection):
-            if let piercedBody = world.body(id: entryID) {
-                let popCenter = cohesionLayout.bubblesByID[entryID]?.visualCenter ?? piercedBody.position
-                let popColor = colorsByID[entryID] ?? settings.defaultColorHex
-                popBursts.append(
-                    BubblePopBurst(
-                        center: popCenter,
-                        radius: piercedBody.radius,
-                        colorHex: popColor,
-                        impactDirection: impactDirection,
-                        seed: entryID.hashValue ^ Int(timestamp * 1000)
+        if isStickVisible {
+            let stickEvent = stick.step(
+                dt: frameDt,
+                now: CACurrentMediaTime(),
+                bounds: bounds,
+                bodies: world.bodies,
+                pierceableIDs: pierceableEntryIDs
+            )
+            switch stickEvent {
+            case .none:
+                break
+            case .armed:
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+            case .pierced(let entryID, _, let impactDirection):
+                guard let entry = store.entries.first(where: { $0.id == entryID }), entry.isPendingBubblePop else {
+                    break
+                }
+                if inspectedEntryID == entryID {
+                    dismissDetailCard()
+                }
+                if let piercedBody = world.body(id: entryID) {
+                    let popCenter = cohesionLayout.bubblesByID[entryID]?.visualCenter ?? piercedBody.position
+                    let popColor = colorsByID[entryID] ?? settings.defaultColorHex
+                    popBursts.append(
+                        BubblePopBurst(
+                            center: popCenter,
+                            radius: piercedBody.radius,
+                            colorHex: popColor,
+                            impactDirection: impactDirection,
+                            seed: entryID.hashValue ^ Int(timestamp * 1000)
+                        )
                     )
-                )
 
-                // Outward shockwave ripple onto nearby bubbles
-                let shockRadius = piercedBody.radius * 3.5
-                for neighbor in world.bodies where neighbor.id != entryID && !neighbor.isDragging {
-                    let dx = neighbor.position.x - popCenter.x
-                    let dy = neighbor.position.y - popCenter.y
-                    let dist = hypot(dx, dy)
-                    if dist > 1e-3 && dist < shockRadius {
-                        let falloff = 1.0 - (dist / shockRadius)
-                        let nx = dx / dist
-                        let ny = dy / dist
-                        var updated = neighbor
-                        let impulse = 220.0 * falloff
-                        updated.velocity.dx += nx * impulse
-                        updated.velocity.dy += ny * impulse
-                        updated.impactSquish = max(updated.impactSquish, 0.35 * falloff)
-                        updated.impactAngle = atan2(ny, nx)
-                        updated.restingFrames = 0
-                        world.upsert(updated)
+                    // Outward shockwave ripple onto nearby bubbles (skipping locked bubbles)
+                    let shockRadius = piercedBody.radius * 3.5
+                    for neighbor in world.bodies where neighbor.id != entryID && !neighbor.isDragging && !neighbor.isLocked {
+                        let dx = neighbor.position.x - popCenter.x
+                        let dy = neighbor.position.y - popCenter.y
+                        let dist = hypot(dx, dy)
+                        if dist > 1e-3 && dist < shockRadius {
+                            let falloff = 1.0 - (dist / shockRadius)
+                            let nx = dx / dist
+                            let ny = dy / dist
+                            var updated = neighbor
+                            let impulse = 220.0 * falloff
+                            updated.velocity.dx += nx * impulse
+                            updated.velocity.dy += ny * impulse
+                            updated.impactSquish = max(updated.impactSquish, 0.35 * falloff)
+                            updated.impactAngle = atan2(ny, nx)
+                            updated.restingFrames = 0
+                            world.upsert(updated)
+                        }
                     }
                 }
-            }
-            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-            if let entry = store.entries.first(where: { $0.id == entryID }), !entry.done {
-                store.toggle(entryID)
+                NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+                store.dismissPoppedBubble(entryID)
+            case .deflected(let entryID, _, let impactDirection):
+                if var hitBody = world.body(id: entryID), !hitBody.isDragging && !hitBody.isLocked {
+                    hitBody.velocity.dx += impactDirection.dx * 75.0
+                    hitBody.velocity.dy += impactDirection.dy * 75.0
+                    let outward = CGVector(dx: -impactDirection.dx, dy: -impactDirection.dy)
+                    hitBody.impactSquish = max(hitBody.impactSquish, 0.34)
+                    hitBody.impactSquishVelocity = 4.5
+                    hitBody.impactNormal = outward
+                    hitBody.impactAngle = atan2(outward.dy, outward.dx)
+                    hitBody.restingFrames = 0
+                    world.upsert(hitBody)
+                }
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
             }
         }
 
@@ -1037,7 +1113,7 @@ final class BubbleDesktopController: NSObject, ObservableObject {
             }
         }
 
-        if isSettlingIdle && !stick.isAnimating && popBursts.isEmpty {
+        if isSettlingIdle && (!isStickVisible || !stick.isAnimating) && popBursts.isEmpty {
             stopSimulationLoop()
             snapshotAllCenters()
         }
@@ -1077,13 +1153,16 @@ final class BubbleDesktopController: NSObject, ObservableObject {
 
     private func updateStickOverlay(stage: BubbleStageView, bounds: CGRect, stageOrigin: CGPoint) {
         let stickView = stage.stickOverlayView
+        let stickEnabled = isStickVisible
         let targetRadius = stick.lockedTargetID.flatMap { world.body(id: $0)?.radius }
-        let needsRedraw = stickView.stick != stick
+        let needsRedraw = stickView.isStickEnabled != stickEnabled
+            || stickView.stick != stick
             || stickView.stageOrigin != stageOrigin
             || stickView.isHovered != isHoveringStick
             || stickView.targetRadius != targetRadius
-            || (stick.isCharging && stick.isArmed)
+            || (stickEnabled && stick.isCharging && stick.isArmed)
         if needsRedraw {
+            stickView.isStickEnabled = stickEnabled
             stickView.stick = stick
             stickView.stageOrigin = stageOrigin
             stickView.isHovered = isHoveringStick
@@ -1098,7 +1177,7 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         let settings = settingsStore.settings
         let bounds = desktopBounds
         let stageOrigin = stageFrame(for: bounds).origin
-        for entry in store.pinnedEntries {
+        for entry in activeBubbleEntries {
             guard var body = world.body(id: entry.id) else { continue }
             let newDiameter = BubbleSizing.diameter(for: entry, settings: settings, now: now)
             let newRadius = newDiameter * 0.5
@@ -1119,6 +1198,7 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         stopSimulationLoop()
         world.wakeAll()
         reconcileBubbles()
+        syncDetailCardIfNeeded()
         if wasRunning {
             ensureSimulationRunning()
         }
@@ -1146,7 +1226,9 @@ final class BubbleDesktopController: NSObject, ObservableObject {
             height: body.position.y - cursor.y
         )
         dragAccumulatedTravel = 0
-        world.beginDrag(id: entryID, at: body.position, time: CACurrentMediaTime())
+        dragStartTime = CACurrentMediaTime()
+        dragStartCursor = cursor
+        world.beginDrag(id: entryID, at: body.position, time: dragStartTime)
 
         if let updatedBody = world.body(id: entryID),
            let entry = store.entries.first(where: { $0.id == entryID }) {
@@ -1173,6 +1255,17 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         let bounds = desktopBounds
         let stageOrigin = stageFrame(for: bounds).origin
         let cursor = cursorLocationProvider()
+        let cursorTravel = hypot(cursor.x - dragStartCursor.x, cursor.y - dragStartCursor.y)
+        if inspectedEntryID != nil {
+            if dragAccumulatedTravel < 5.0 && cursorTravel < 5.0 {
+                if entryID == inspectedEntryID {
+                    return
+                }
+            } else {
+                dismissDetailCard()
+            }
+        }
+
         let rawCenter = CGPoint(
             x: cursor.x + dragGrabOffset.width,
             y: cursor.y + dragGrabOffset.height
@@ -1203,16 +1296,36 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         }
 
         let now = CACurrentMediaTime()
+        let cursor = cursorLocationProvider()
+        let cursorTravel = hypot(cursor.x - dragStartCursor.x, cursor.y - dragStartCursor.y)
+        let holdDuration = now - dragStartTime
         world.endDrag(id: entryID, time: now)
         activeDragID = nil
 
-        if event.clickCount >= 2 && dragAccumulatedTravel < 6.0 {
+        if event.clickCount >= 2 && dragAccumulatedTravel < 6.0 && cursorTravel < 6.0 {
+            dismissDetailCard()
             var stationary = world.body(id: entryID) ?? body
             stationary.velocity = .zero
             stationary.isDragging = false
             world.upsert(stationary)
             refreshHoverAndPassThrough()
             openEntryInMemo(entryID)
+            ensureSimulationRunning()
+            return
+        }
+
+        if event.clickCount == 1 && dragAccumulatedTravel < 5.0 && cursorTravel < 5.0 && holdDuration < 0.35 {
+            var stationary = world.body(id: entryID) ?? body
+            stationary.velocity = .zero
+            stationary.isDragging = false
+            stationary.restingFrames = 0
+            world.upsert(stationary)
+            if inspectedEntryID == entryID {
+                dismissDetailCard()
+            } else {
+                presentDetailCard(for: entryID)
+            }
+            refreshHoverAndPassThrough()
             ensureSimulationRunning()
             return
         }
@@ -1237,6 +1350,242 @@ final class BubbleDesktopController: NSObject, ObservableObject {
 
         refreshHoverAndPassThrough()
         ensureSimulationRunning()
+    }
+
+    // MARK: Short-Click Locked Detail Card
+
+    func presentDetailCard(for entryID: String) {
+        guard let entry = activeBubbleEntries.first(where: { $0.id == entryID }),
+              let body = world.body(id: entryID) else {
+            dismissDetailCard()
+            return
+        }
+
+        let previousID = inspectedEntryID
+        if let previousID, previousID != entryID {
+            world.setLocked(id: previousID, locked: false)
+        }
+
+        inspectedEntryID = entryID
+        world.setLocked(id: entryID, locked: true)
+
+        let settings = settingsStore.settings
+        let colorHex = entry.bubbleHex(fallback: settings.defaultColorHex)
+
+        if let vm = detailCardViewModel {
+            vm.entry = entry
+            vm.colorHex = colorHex
+            configureDetailCardCallbacks(vm, entryID: entryID)
+        } else {
+            let vm = BubbleDetailCardViewModel(entry: entry, colorHex: colorHex)
+            configureDetailCardCallbacks(vm, entryID: entryID)
+            detailCardViewModel = vm
+            let view = BubbleDetailCardView(viewModel: vm)
+            detailCardHostingView = NSHostingView(rootView: view)
+        }
+
+        let panel = ensureDetailCardPanel()
+        panel.level = NSWindow.Level(rawValue: desiredWindowLevel(for: settings).rawValue + 1)
+        panel.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+        if let hosting = detailCardHostingView, panel.contentView !== hosting {
+            panel.contentView = hosting
+        }
+
+        repositionDetailCard(for: entryID, body: body)
+
+        let wasVisible = panel.isVisible
+        if !wasVisible {
+            let reduceMotion = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion
+            panel.alphaValue = reduceMotion ? 1.0 : 0.0
+            panel.orderFrontRegardless()
+            if !reduceMotion {
+                NSAnimationContext.runAnimationGroup { ctx in
+                    ctx.duration = 0.14
+                    panel.animator().alphaValue = 1.0
+                }
+            }
+        } else {
+            panel.orderFrontRegardless()
+        }
+
+        installCardDismissMonitors()
+        refreshInspectedVisualStates(ids: [previousID, entryID].compactMap { $0 })
+        ensureSimulationRunning()
+    }
+
+    func dismissDetailCard() {
+        removeCardDismissMonitors()
+        let oldID = inspectedEntryID
+        inspectedEntryID = nil
+        if let oldID {
+            world.setLocked(id: oldID, locked: false)
+        }
+        detailCardPanel?.orderOut(nil)
+        if let oldID {
+            refreshInspectedVisualStates(ids: [oldID])
+            ensureSimulationRunning()
+        }
+    }
+
+    private func configureDetailCardCallbacks(_ vm: BubbleDetailCardViewModel, entryID: String) {
+        vm.onClose = { [weak self] in
+            self?.dismissDetailCard()
+        }
+        vm.onToggleComplete = { [weak self] in
+            self?.store.toggle(entryID)
+            self?.dismissDetailCard()
+        }
+        vm.onEdit = { [weak self] in
+            self?.dismissDetailCard()
+            self?.openEntryInMemo(entryID)
+        }
+        vm.onUnpin = { [weak self] in
+            self?.dismissDetailCard()
+            self?.store.togglePin(entryID)
+        }
+    }
+
+    private func ensureDetailCardPanel() -> BubbleDetailCardPanel {
+        if let existing = detailCardPanel {
+            existing.onEscape = { [weak self] in self?.dismissDetailCard() }
+            return existing
+        }
+        let panel = BubbleDetailCardPanel(
+            contentRect: NSRect(x: 0, y: 0, width: BubbleDetailCardView.cardWidth, height: 180),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.hidesOnDeactivate = false
+        panel.isMovableByWindowBackground = false
+        panel.animationBehavior = .none
+        panel.isReleasedWhenClosed = false
+        panel.isRestorable = false
+        panel.onEscape = { [weak self] in self?.dismissDetailCard() }
+        detailCardPanel = panel
+        return panel
+    }
+
+    private func repositionDetailCard(for entryID: String, body: BubbleBody) {
+        guard let panel = detailCardPanel, let hosting = detailCardHostingView else { return }
+        hosting.layoutSubtreeIfNeeded()
+        let fitted = hosting.fittingSize
+        let cardSize = CGSize(
+            width: BubbleDetailCardView.cardWidth,
+            height: min(max(fitted.height, 108.0), 320.0)
+        )
+        let bounds = desktopBounds
+        let stageOrigin = stageFrame(for: bounds).origin
+        let bubbleCenter: CGPoint
+        if let item = itemViews[entryID] {
+            bubbleCenter = CGPoint(
+                x: item.frame.midX + stageOrigin.x,
+                y: item.frame.midY + stageOrigin.y
+            )
+        } else {
+            bubbleCenter = body.position
+        }
+        let frame = BubbleCardPlacement.cardFrame(
+            bubbleCenter: bubbleCenter,
+            bubbleRadius: body.radius,
+            cardSize: cardSize,
+            bounds: bounds
+        )
+        panel.setFrame(frame, display: true)
+    }
+
+    private func syncDetailCardIfNeeded() {
+        guard let id = inspectedEntryID else { return }
+        let settings = settingsStore.settings
+        guard settings.bubblesEnabled,
+              settings.displayMode == .bubbles,
+              let entry = activeBubbleEntries.first(where: { $0.id == id }),
+              let body = world.body(id: id) else {
+            dismissDetailCard()
+            return
+        }
+        if let vm = detailCardViewModel {
+            vm.entry = entry
+            vm.colorHex = entry.bubbleHex(fallback: settings.defaultColorHex)
+            configureDetailCardCallbacks(vm, entryID: id)
+        }
+        if let panel = detailCardPanel {
+            panel.level = NSWindow.Level(rawValue: desiredWindowLevel(for: settings).rawValue + 1)
+        }
+        repositionDetailCard(for: id, body: body)
+    }
+
+    private func refreshInspectedVisualStates(ids: [String]) {
+        let settings = settingsStore.settings
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        for id in ids {
+            guard let body = world.body(id: id),
+                  let entry = store.entries.first(where: { $0.id == id }) else { continue }
+            pushVisualState(
+                for: entry,
+                body: body,
+                diameter: body.radius * 2,
+                colorHex: entry.bubbleHex(fallback: settings.defaultColorHex),
+                settings: settings
+            )
+        }
+        CATransaction.commit()
+    }
+
+    private func isScreenPointOnBubble(_ screenPoint: CGPoint) -> Bool {
+        guard let panel = stagePanel, let stage = stageView else { return false }
+        let stagePoint = stage.convert(
+            NSPoint(x: screenPoint.x - panel.frame.origin.x, y: screenPoint.y - panel.frame.origin.y),
+            from: nil
+        )
+        return stage.topBubbleItem(at: stagePoint) != nil
+    }
+
+    private func installCardDismissMonitors() {
+        guard cardDismissGlobalMonitor == nil, cardDismissLocalMonitor == nil else { return }
+
+        cardDismissGlobalMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown]) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.inspectedEntryID != nil else { return }
+                let pt = NSEvent.mouseLocation
+                if self.detailCardPanel?.frame.contains(pt) == true || self.isScreenPointOnBubble(pt) {
+                    return
+                }
+                self.dismissDetailCard()
+            }
+        }
+
+        cardDismissLocalMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown]) { [weak self] event in
+            guard let self, self.inspectedEntryID != nil else { return event }
+            if event.type == .keyDown {
+                if event.keyCode == 53 {
+                    self.dismissDetailCard()
+                    return nil
+                }
+                return event
+            }
+            let pt = NSEvent.mouseLocation
+            if self.detailCardPanel?.frame.contains(pt) == true || self.isScreenPointOnBubble(pt) {
+                return event
+            }
+            self.dismissDetailCard()
+            return event
+        }
+    }
+
+    private func removeCardDismissMonitors() {
+        if let cardDismissGlobalMonitor {
+            NSEvent.removeMonitor(cardDismissGlobalMonitor)
+            self.cardDismissGlobalMonitor = nil
+        }
+        if let cardDismissLocalMonitor {
+            NSEvent.removeMonitor(cardDismissLocalMonitor)
+            self.cardDismissLocalMonitor = nil
+        }
     }
 
     // MARK: Wooden Stick Mouse Interactions
@@ -1325,13 +1674,13 @@ final class BubbleDesktopController: NSObject, ObservableObject {
 
     private func hasVisibleMainWindow() -> Bool {
         NSApp.windows.contains { win in
-            !(win is BubbleStagePanel) && !(win is StickyNotePanel) && win.canBecomeMain && (win.isVisible || win.isMiniaturized)
+            !(win is BubbleStagePanel) && !(win is BubbleDetailCardPanel) && !(win is StickyNotePanel) && !(win is StarStagePanel) && win.canBecomeMain && (win.isVisible || win.isMiniaturized)
         }
     }
 
     private func activateMainMemoWindow() {
         NSApp.activate(ignoringOtherApps: true)
-        for window in NSApp.windows where !(window is BubbleStagePanel) && !(window is StickyNotePanel) && window.canBecomeMain {
+        for window in NSApp.windows where !(window is BubbleStagePanel) && !(window is BubbleDetailCardPanel) && !(window is StickyNotePanel) && !(window is StarStagePanel) && window.canBecomeMain {
             if window.isMiniaturized {
                 window.deminiaturize(nil)
             }
@@ -1340,6 +1689,7 @@ final class BubbleDesktopController: NSObject, ObservableObject {
     }
 
     func presentContextMenu(entryID: String, event: NSEvent) {
+        dismissDetailCard()
         guard let entry = store.entries.first(where: { $0.id == entryID }),
               let hostView = stageView else { return }
 
@@ -1355,6 +1705,18 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         completeItem.representedObject = entryID
         completeItem.image = NSImage(systemSymbolName: "checkmark.circle", accessibilityDescription: nil)
         menu.addItem(completeItem)
+
+        if entry.isPendingBubblePop {
+            let dismissItem = NSMenuItem(
+                title: "Dismiss Completed Bubble",
+                action: #selector(menuDismissCompletedBubble(_:)),
+                keyEquivalent: ""
+            )
+            dismissItem.target = self
+            dismissItem.representedObject = entryID
+            dismissItem.image = NSImage(systemSymbolName: "xmark.circle", accessibilityDescription: nil)
+            menu.addItem(dismissItem)
+        }
 
         let openItem = NSMenuItem(
             title: "Edit in Memo…",
@@ -1407,6 +1769,15 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         floatItem.state = settingsStore.settings.floatAboveWindows ? .on : .off
         menu.addItem(floatItem)
 
+        let stickItem = NSMenuItem(
+            title: "Wooden Stick",
+            action: #selector(menuToggleWoodenStick(_:)),
+            keyEquivalent: ""
+        )
+        stickItem.target = self
+        stickItem.state = settingsStore.settings.woodenStickEnabled ? .on : .off
+        menu.addItem(stickItem)
+
         let switchToStickiesItem = NSMenuItem(
             title: "Switch to Desktop Stickies",
             action: #selector(menuSwitchToStickies(_:)),
@@ -1415,6 +1786,15 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         switchToStickiesItem.target = self
         switchToStickiesItem.image = NSImage(systemSymbolName: "square.text.square", accessibilityDescription: nil)
         menu.addItem(switchToStickiesItem)
+
+        let switchToStarsItem = NSMenuItem(
+            title: "Switch to Star Mode",
+            action: #selector(menuSwitchToStars(_:)),
+            keyEquivalent: ""
+        )
+        switchToStarsItem.target = self
+        switchToStarsItem.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil)
+        menu.addItem(switchToStarsItem)
 
         let unpinItem = NSMenuItem(
             title: "Unpin from Desktop",
@@ -1441,6 +1821,11 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         refreshHoverAndPassThrough()
     }
 
+    @objc private func menuDismissCompletedBubble(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String else { return }
+        store.dismissPoppedBubble(id)
+    }
+
     @objc private func menuToggleComplete(_ sender: NSMenuItem) {
         guard let id = sender.representedObject as? String else { return }
         store.toggle(id)
@@ -1460,8 +1845,16 @@ final class BubbleDesktopController: NSObject, ObservableObject {
         settingsStore.update { $0.floatAboveWindows.toggle() }
     }
 
+    @objc private func menuToggleWoodenStick(_ sender: NSMenuItem) {
+        settingsStore.update { $0.woodenStickEnabled.toggle() }
+    }
+
     @objc private func menuSwitchToStickies(_ sender: NSMenuItem) {
         settingsStore.update { $0.displayMode = .stickies }
+    }
+
+    @objc private func menuSwitchToStars(_ sender: NSMenuItem) {
+        settingsStore.update { $0.displayMode = .stars }
     }
 
     @objc private func menuUnpinEntry(_ sender: NSMenuItem) {

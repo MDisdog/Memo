@@ -8,6 +8,7 @@ enum WoodenStickPhase: Equatable {
     case charging(startTime: TimeInterval)
     case flying
     case piercing(entryID: String, elapsed: TimeInterval)
+    case deflecting(entryID: String, elapsed: TimeInterval)
     case returning(elapsed: TimeInterval)
 }
 
@@ -15,11 +16,12 @@ enum StickStepEvent: Equatable {
     case none
     case armed
     case pierced(entryID: String, impactPoint: CGPoint, impactDirection: CGVector)
+    case deflected(entryID: String, impactPoint: CGPoint, impactDirection: CGVector)
 }
 
 /// Interactive desktop wooden stick resting in the top-left corner.
-/// Holding (long-press) arms and aims the stick; releasing launches it across
-/// the desktop to pierce a bubble and mark its task done.
+/// Holding (long-press) arms the stick and dragging aims manually (no auto-lock);
+/// releasing launches it across the desktop to pierce any bubble in its path.
 struct WoodenStickModel: Equatable {
     static let length: CGFloat = 96.0
     static let shaftRadius: CGFloat = 3.8
@@ -32,6 +34,7 @@ struct WoodenStickModel: Equatable {
     static let maxLaunchSpeed: CGFloat = 2900.0
     static let maxPullback: CGFloat = 26.0
     static let pierceGlideDuration: TimeInterval = 0.18
+    static let deflectDuration: TimeInterval = 0.24
     static let returnDuration: TimeInterval = 0.36
     static let maxFlightDuration: TimeInterval = 2.5
 
@@ -39,6 +42,7 @@ struct WoodenStickModel: Equatable {
     var position: CGPoint = .zero
     var velocity: CGVector = .zero
     var angle: CGFloat = restAngle
+    var angularVelocity: CGFloat = 0
     var charge: CGFloat = 0
     var isArmed: Bool = false
     var didNotifyArmed: Bool = false
@@ -83,6 +87,7 @@ struct WoodenStickModel: Equatable {
         position = Self.restPosition(in: bounds)
         velocity = .zero
         angle = Self.restAngle
+        angularVelocity = 0
         charge = 0
         isArmed = false
         didNotifyArmed = false
@@ -109,7 +114,7 @@ struct WoodenStickModel: Equatable {
             )
             let dist = Self.pointToSegmentDistance(point: screenPoint, a: a, b: b)
             return dist <= Self.shaftRadius + Self.hitPadding
-        case .flying, .piercing, .returning:
+        case .flying, .piercing, .deflecting, .returning:
             return false
         }
     }
@@ -119,6 +124,7 @@ struct WoodenStickModel: Equatable {
         phase = .charging(startTime: time)
         position = restPos
         velocity = .zero
+        angularVelocity = 0
         charge = 0
         isArmed = false
         didNotifyArmed = false
@@ -134,7 +140,7 @@ struct WoodenStickModel: Equatable {
     mutating func updateHold(cursor: CGPoint, time: TimeInterval, bounds: CGRect, bodies: [BubbleBody]) {
         guard case .charging = phase else { return }
         currentCursor = cursor
-        if !hasManualAim && hypot(cursor.x - pressStartCursor.x, cursor.y - pressStartCursor.y) >= 16.0 {
+        if !hasManualAim && hypot(cursor.x - pressStartCursor.x, cursor.y - pressStartCursor.y) >= 8.0 {
             hasManualAim = true
         }
         updateAim(restPos: Self.restPosition(in: bounds), bodies: bodies)
@@ -157,19 +163,10 @@ struct WoodenStickModel: Equatable {
             return false
         }
 
-        if let targetID = lockedTargetID,
-           let target = bodies.first(where: { $0.id == targetID }) {
-            let dx = target.position.x - position.x
-            let dy = target.position.y - position.y
-            if hypot(dx, dy) > 1e-3 {
-                angle = atan2(dy, dx)
-                lockedTargetPoint = target.position
-            }
-        }
-
         charge = effectiveCharge
         let speed = Self.minLaunchSpeed + (Self.maxLaunchSpeed - Self.minLaunchSpeed) * charge
         velocity = CGVector(dx: cos(angle) * speed, dy: sin(angle) * speed)
+        angularVelocity = 0
         phase = .flying
         isArmed = true
         opacity = 1.0
@@ -182,7 +179,8 @@ struct WoodenStickModel: Equatable {
         dt rawDt: TimeInterval,
         now: TimeInterval,
         bounds: CGRect,
-        bodies: [BubbleBody]
+        bodies: [BubbleBody],
+        pierceableIDs: Set<String>
     ) -> StickStepEvent {
         let dt = min(max(rawDt, 0), 1.0 / 20.0)
         let restPos = Self.restPosition(in: bounds)
@@ -250,16 +248,37 @@ struct WoodenStickModel: Equatable {
                 )
                 let tipOffsetX = cos(angle) * (Self.length * 0.55)
                 let tipOffsetY = sin(angle) * (Self.length * 0.55)
-                position = CGPoint(
-                    x: impactPoint.x - tipOffsetX + cos(angle) * 14.0,
-                    y: impactPoint.y - tipOffsetY + sin(angle) * 14.0
-                )
-
                 let spd = max(hypot(velocity.dx, velocity.dy), 1.0)
                 let dir = CGVector(dx: velocity.dx / spd, dy: velocity.dy / spd)
-                velocity = CGVector(dx: velocity.dx * 0.28, dy: velocity.dy * 0.28)
-                phase = .piercing(entryID: hit.body.id, elapsed: 0)
-                return .pierced(entryID: hit.body.id, impactPoint: impactPoint, impactDirection: dir)
+
+                if pierceableIDs.contains(hit.body.id) {
+                    position = CGPoint(
+                        x: impactPoint.x - tipOffsetX + cos(angle) * 14.0,
+                        y: impactPoint.y - tipOffsetY + sin(angle) * 14.0
+                    )
+                    velocity = CGVector(dx: velocity.dx * 0.28, dy: velocity.dy * 0.28)
+                    angularVelocity = 0
+                    phase = .piercing(entryID: hit.body.id, elapsed: 0)
+                    return .pierced(entryID: hit.body.id, impactPoint: impactPoint, impactDirection: dir)
+                } else {
+                    let nxRaw = impactPoint.x - hit.body.position.x
+                    let nyRaw = impactPoint.y - hit.body.position.y
+                    let nLen = hypot(nxRaw, nyRaw)
+                    let n = nLen > 1e-4 ? CGVector(dx: nxRaw / nLen, dy: nyRaw / nLen) : CGVector(dx: -dir.dx, dy: -dir.dy)
+                    let vn = velocity.dx * n.dx + velocity.dy * n.dy
+                    let rx = velocity.dx - 2.0 * vn * n.dx
+                    let ry = velocity.dy - 2.0 * vn * n.dy
+                    velocity = CGVector(dx: rx * 0.32, dy: ry * 0.32)
+                    position = CGPoint(
+                        x: impactPoint.x - tipOffsetX + n.dx * 6.0,
+                        y: impactPoint.y - tipOffsetY + n.dy * 6.0
+                    )
+                    let cross = dir.dx * n.dy - dir.dy * n.dx
+                    angularVelocity = (cross >= 0 ? 1.0 : -1.0) * 9.5
+                    trailPoints.removeAll(keepingCapacity: true)
+                    phase = .deflecting(entryID: hit.body.id, elapsed: 0)
+                    return .deflected(entryID: hit.body.id, impactPoint: impactPoint, impactDirection: dir)
+                }
             }
 
             let escapeBounds = bounds.insetBy(dx: -90, dy: -90)
@@ -286,6 +305,26 @@ struct WoodenStickModel: Equatable {
             }
             return .none
 
+        case .deflecting(let entryID, let elapsed):
+            let nextElapsed = elapsed + dt
+            let dtCG = CGFloat(dt)
+            let drag = exp(-8.0 * dtCG)
+            velocity.dx *= drag
+            velocity.dy *= drag
+            position.x += velocity.dx * dtCG
+            position.y += velocity.dy * dtCG
+            angle += angularVelocity * dtCG
+            angularVelocity *= drag
+            trailPoints.removeAll(keepingCapacity: true)
+
+            if nextElapsed >= Self.deflectDuration {
+                angularVelocity = 0
+                phase = .returning(elapsed: 0)
+            } else {
+                phase = .deflecting(entryID: entryID, elapsed: nextElapsed)
+            }
+            return .none
+
         case .returning(let elapsed):
             let nextElapsed = elapsed + dt
             if nextElapsed >= Self.returnDuration {
@@ -295,6 +334,7 @@ struct WoodenStickModel: Equatable {
             }
 
             phase = .returning(elapsed: nextElapsed)
+            angularVelocity = 0
             let fadeOutDur = 0.14
             if nextElapsed < fadeOutDur {
                 let p = CGFloat(nextElapsed / fadeOutDur)
@@ -315,83 +355,18 @@ struct WoodenStickModel: Equatable {
     }
 
     private mutating func updateAim(restPos: CGPoint, bodies: [BubbleBody]) {
-        guard !bodies.isEmpty else {
-            if hasManualAim {
-                let dx = currentCursor.x - restPos.x
-                let dy = currentCursor.y - restPos.y
-                angle = hypot(dx, dy) > 4.0 ? atan2(dy, dx) : Self.restAngle
-            } else {
-                angle = Self.restAngle
-            }
-            lockedTargetID = nil
-            lockedTargetPoint = nil
+        _ = bodies
+        lockedTargetID = nil
+        lockedTargetPoint = nil
+
+        guard hasManualAim else {
+            angle = Self.restAngle
             return
         }
 
-        if !hasManualAim {
-            // In-place long press: lock onto nearest bubble to the stick rest position
-            if let nearest = bodies.min(by: {
-                hypot($0.position.x - restPos.x, $0.position.y - restPos.y)
-                    < hypot($1.position.x - restPos.x, $1.position.y - restPos.y)
-            }) {
-                lockedTargetID = nearest.id
-                lockedTargetPoint = nearest.position
-                let dx = nearest.position.x - restPos.x
-                let dy = nearest.position.y - restPos.y
-                angle = hypot(dx, dy) > 1e-3 ? atan2(dy, dx) : Self.restAngle
-            }
-            return
-        }
-
-        // Manual aim: aim from restPos through currentCursor, with magnetic lock along cursor/ray
         let aimDx = currentCursor.x - restPos.x
         let aimDy = currentCursor.y - restPos.y
-        let aimDist = hypot(aimDx, aimDy)
-        guard aimDist > 4.0 else {
-            angle = Self.restAngle
-            lockedTargetID = nil
-            lockedTargetPoint = nil
-            return
-        }
-
-        let rayDir = CGVector(dx: aimDx / aimDist, dy: aimDy / aimDist)
-
-        // Priority 1: bubble directly under cursor (+14pt margin)
-        if let underCursor = bodies.min(by: {
-            (hypot($0.position.x - currentCursor.x, $0.position.y - currentCursor.y) - $0.radius)
-                < (hypot($1.position.x - currentCursor.x, $1.position.y - currentCursor.y) - $1.radius)
-        }),
-           hypot(underCursor.position.x - currentCursor.x, underCursor.position.y - currentCursor.y) <= underCursor.radius + 14.0 {
-            lockedTargetID = underCursor.id
-            lockedTargetPoint = underCursor.position
-            angle = atan2(underCursor.position.y - restPos.y, underCursor.position.x - restPos.x)
-            return
-        }
-
-        // Priority 2: closest bubble along the forward aim ray within perpendicular tolerance (r + 12pt)
-        var bestAlongRay: (body: BubbleBody, along: CGFloat)?
-        for body in bodies {
-            let relX = body.position.x - restPos.x
-            let relY = body.position.y - restPos.y
-            let along = relX * rayDir.dx + relY * rayDir.dy
-            guard along > 0 else { continue }
-            let perp = abs(relX * (-rayDir.dy) + relY * rayDir.dx)
-            if perp <= body.radius + 12.0 {
-                if bestAlongRay == nil || along < bestAlongRay!.along {
-                    bestAlongRay = (body, along)
-                }
-            }
-        }
-
-        if let locked = bestAlongRay?.body {
-            lockedTargetID = locked.id
-            lockedTargetPoint = locked.position
-            angle = atan2(locked.position.y - restPos.y, locked.position.x - restPos.x)
-        } else {
-            lockedTargetID = nil
-            lockedTargetPoint = nil
-            angle = atan2(aimDy, aimDx)
-        }
+        angle = hypot(aimDx, aimDy) > 4.0 ? atan2(aimDy, aimDx) : Self.restAngle
     }
 
     static func pointToSegmentDistance(point: CGPoint, a: CGPoint, b: CGPoint) -> CGFloat {

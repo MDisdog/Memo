@@ -123,8 +123,16 @@ final class BubbleCohesionOverlayView: NSView {
             ? NSColor(srgbRed: 0.78, green: 0.90, blue: 1.0, alpha: 1.0)
             : BubbleColor.nsColor(edge.colorHex)
 
-        let baseAngle = atan2(n.dy, n.dx)
+        let gapOut = max(0, edge.wallDistance - r)
         let w = edge.chordHalfWidth
+        let isContact = contactBlend > 0.01 && w > 0.25
+
+        // No floating bridge across empty air: only whisper-thin capillary kiss within 4.5 pt
+        if !isContact && gapOut >= 4.5 {
+            return
+        }
+
+        let baseAngle = atan2(n.dy, n.dx)
         let baseTheta: CGFloat = (edge.wallDistance < r && w > 0.1)
             ? atan2(w, max(edge.wallDistance, 0.001))
             : 0
@@ -141,10 +149,9 @@ final class BubbleCohesionOverlayView: NSView {
             y: c.y + (n.dy * cosT - t.dy * sinT) * r
         )
 
-        let gapOut = max(0, edge.wallDistance - r)
-        let flare = min(max(r * 0.24, 10.0), 28.0)
-            * (0.35 + 0.65 * s)
-            * (1.0 - 0.35 * min(gapOut / 30.0, 1.0))
+        let flare = min(max(r * 0.075, 2.5), 6.5)
+            * (0.40 + 0.60 * s)
+            * (1.0 - 0.45 * min(gapOut / 4.5, 1.0))
         let wallHalfSpan = w + flare
         let fPos = CGPoint(x: wPt.x + t.dx * wallHalfSpan, y: wPt.y + t.dy * wallHalfSpan)
         let fNeg = CGPoint(x: wPt.x - t.dx * wallHalfSpan, y: wPt.y - t.dy * wallHalfSpan)
@@ -153,28 +160,23 @@ final class BubbleCohesionOverlayView: NSView {
         let tanAPos = CGVector(dx: n.dx * sinT - t.dx * cosT, dy: n.dy * sinT - t.dy * cosT)
         let tanANeg = CGVector(dx: n.dx * sinT + t.dx * cosT, dy: n.dy * sinT + t.dy * cosT)
 
-        let dWallA = max(edge.wallDistance - r * cosT, 1.5)
+        let dWallA = max(edge.wallDistance - r * cosT, 1.0)
         let span = hypot(fPos.x - aPos.x, fPos.y - aPos.y)
-        let waistFloor = w > 0.5 ? w * 0.72 : max(2.2, r * 0.10 * s)
-        let maxHForWall = dWallA * 0.78 / max(sinT, 0.15)
-        let maxHForWaist = max(1.5, (r * sinT - waistFloor) / max(cosT, 0.22))
-        let h1 = min(span * 0.44, min(maxHForWall, maxHForWaist))
-        let h2 = min(span * 0.46, max(flare * 0.72, 4.0))
+        let waistFloor = w > 0.5 ? w * 0.84 : max(1.4, r * 0.05 * s)
+        let maxHForWall = dWallA * 0.72 / max(sinT, 0.15)
+        let maxHForWaist = max(1.0, (r * sinT - waistFloor) / max(cosT, 0.22))
+        let h1 = min(span * 0.42, min(maxHForWall, maxHForWaist))
+        let h2 = min(span * 0.44, max(flare * 0.68, 2.0))
 
         let c1Pos = CGPoint(x: aPos.x + tanAPos.dx * h1, y: aPos.y + tanAPos.dy * h1)
         let c2Pos = CGPoint(x: fPos.x - t.dx * h2, y: fPos.y - t.dy * h2)
         let c1Neg = CGPoint(x: aNeg.x + tanANeg.dx * h1, y: aNeg.y + tanANeg.dy * h1)
         let c2Neg = CGPoint(x: fNeg.x + t.dx * h2, y: fNeg.y + t.dy * h2)
 
-        // 1. Exterior liquid meniscus fill (bounded strictly by bubble perimeter so interior stays crystal clear)
         let glassAlphaScale: CGFloat = reduceTransparency ? 0.55 : 1.0
-        let fillColors = [
-            NSColor.white.withAlphaComponent(0.24 * s * glassAlphaScale).cgColor,
-            tintNS.withAlphaComponent(0.14 * s * glassAlphaScale).cgColor,
-            NSColor.clear.cgColor
-        ] as CFArray
+        let kissFade: CGFloat = isContact ? 1.0 : pow(max(0, 1.0 - gapOut / 4.5), 2.0) * 0.42
 
-        if contactBlend > 0.01 && w > 0.25 {
+        if isContact {
             let jPos = CGPoint(x: wPt.x + t.dx * w, y: wPt.y + t.dy * w)
             let jNeg = CGPoint(x: wPt.x - t.dx * w, y: wPt.y - t.dy * w)
 
@@ -204,26 +206,69 @@ final class BubbleCohesionOverlayView: NSView {
             )
             pocketNeg.closeSubpath()
 
+            let pocketColors = [
+                NSColor.white.withAlphaComponent(0.14 * s * glassAlphaScale).cgColor,
+                tintNS.withAlphaComponent(0.09 * s * glassAlphaScale).cgColor,
+                NSColor.clear.cgColor
+            ] as CFArray
+
             for (pocket, centerPt) in [(pocketPos, jPos), (pocketNeg, jNeg)] {
                 cg.saveGState()
                 cg.addPath(pocket)
                 cg.clip()
                 if let grad = CGGradient(
                     colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                    colors: fillColors,
-                    locations: [0.0, 0.48, 1.0]
+                    colors: pocketColors,
+                    locations: [0.0, 0.50, 1.0]
                 ) {
                     cg.drawRadialGradient(
                         grad,
                         startCenter: centerPt,
                         startRadius: 0,
                         endCenter: centerPt,
-                        endRadius: max(flare * 1.1, 14.0),
+                        endRadius: max(flare * 1.25, 6.0),
                         options: [.drawsAfterEndLocation]
                     )
                 }
                 cg.restoreGState()
             }
+
+            // Subtle inward glass-fold Fresnel band inside the bubble along the wall contact
+            let seamAlpha = contactBlend * s
+            let foldDepth: CGFloat = 4.0
+            let bubbleCircle = CGPath(
+                ellipseIn: CGRect(x: c.x - r, y: c.y - r, width: r * 2.0, height: r * 2.0),
+                transform: nil
+            )
+            let foldBand = CGMutablePath()
+            foldBand.move(to: jNeg)
+            foldBand.addLine(to: jPos)
+            foldBand.addLine(to: CGPoint(x: jPos.x - n.dx * foldDepth, y: jPos.y - n.dy * foldDepth))
+            foldBand.addLine(to: CGPoint(x: jNeg.x - n.dx * foldDepth, y: jNeg.y - n.dy * foldDepth))
+            foldBand.closeSubpath()
+
+            cg.saveGState()
+            cg.addPath(bubbleCircle)
+            cg.clip()
+            cg.addPath(foldBand)
+            cg.clip()
+            if let foldGrad = CGGradient(
+                colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                colors: [
+                    tintNS.withAlphaComponent(0.09 * seamAlpha * glassAlphaScale).cgColor,
+                    NSColor.white.withAlphaComponent(0.04 * seamAlpha * glassAlphaScale).cgColor,
+                    NSColor.clear.cgColor
+                ] as CFArray,
+                locations: [0.0, 0.45, 1.0]
+            ) {
+                cg.drawLinearGradient(
+                    foldGrad,
+                    start: wPt,
+                    end: CGPoint(x: wPt.x - n.dx * foldDepth, y: wPt.y - n.dy * foldDepth),
+                    options: []
+                )
+            }
+            cg.restoreGState()
         } else {
             let bridge = CGMutablePath()
             bridge.move(to: aPos)
@@ -244,7 +289,11 @@ final class BubbleCohesionOverlayView: NSView {
             cg.clip()
             if let grad = CGGradient(
                 colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: fillColors,
+                colors: [
+                    NSColor.white.withAlphaComponent(0.14 * s * kissFade * glassAlphaScale).cgColor,
+                    tintNS.withAlphaComponent(0.08 * s * kissFade * glassAlphaScale).cgColor,
+                    NSColor.clear.cgColor
+                ] as CFArray,
                 locations: [0.0, 0.55, 1.0]
             ) {
                 cg.drawRadialGradient(
@@ -252,14 +301,14 @@ final class BubbleCohesionOverlayView: NSView {
                     startCenter: wPt,
                     startRadius: 0,
                     endCenter: wPt,
-                    endRadius: max(wallHalfSpan, gapOut + 14.0),
+                    endRadius: max(wallHalfSpan, gapOut + 6.0),
                     options: [.drawsAfterEndLocation]
                 )
             }
             cg.restoreGState()
         }
 
-        // 2. Concave meniscus specular rims with subtle refraction shadow
+        // Concave wetting meniscus rims
         let meniscusCurves = CGMutablePath()
         meniscusCurves.move(to: aPos)
         meniscusCurves.addCurve(to: fPos, control1: c1Pos, control2: c2Pos)
@@ -270,49 +319,50 @@ final class BubbleCohesionOverlayView: NSView {
         cg.setLineCap(.round)
         cg.setLineJoin(.round)
 
-        // Subtle dark micro-refraction backing so glass stays crisp on bright wallpapers
+        let rimAlpha = s * kissFade
         cg.addPath(meniscusCurves)
-        cg.setStrokeColor(NSColor(srgbRed: 0.04, green: 0.07, blue: 0.14, alpha: 0.09 * s).cgColor)
-        cg.setLineWidth(2.2)
+        cg.setStrokeColor(NSColor(srgbRed: 0.04, green: 0.07, blue: 0.14, alpha: 0.11 * rimAlpha).cgColor)
+        cg.setLineWidth(1.1)
         cg.strokePath()
 
-        // Delicate soap-film iridescent bloom
-        let iridEdgeColor = BubbleColor.isClear(edge.colorHex)
-            ? NSColor(srgbRed: 0.72, green: 0.90, blue: 1.0, alpha: (reduceTransparency ? 0.14 : 0.24) * s)
-            : tintNS.withAlphaComponent((reduceTransparency ? 0.14 : 0.22) * s)
         cg.addPath(meniscusCurves)
-        cg.setStrokeColor(iridEdgeColor.cgColor)
-        cg.setLineWidth(4.0)
+        cg.setStrokeColor(NSColor.white.withAlphaComponent(0.60 * rimAlpha).cgColor)
+        cg.setLineWidth(0.85)
         cg.strokePath()
 
-        // Crisp specular rim highlight
-        cg.addPath(meniscusCurves)
-        cg.setStrokeColor(NSColor.white.withAlphaComponent(0.76 * s).cgColor)
-        cg.setLineWidth(1.15)
-        cg.strokePath()
-
-        // 3. Smoothly faded wall contact filament & corner glints
+        // Wall contact filament & lighting-modulated corner catch-lights
         let seamAlpha = contactBlend * s
-        if seamAlpha > 0.01 {
-            let seamHalf = w + flare * 0.42
+        if isContact && seamAlpha > 0.01 {
+            let seamHalf = w + flare * 0.35
             let seamPath = CGMutablePath()
             seamPath.move(to: CGPoint(x: wPt.x - t.dx * seamHalf, y: wPt.y - t.dy * seamHalf))
             seamPath.addLine(to: CGPoint(x: wPt.x + t.dx * seamHalf, y: wPt.y + t.dy * seamHalf))
 
             cg.addPath(seamPath)
-            cg.setStrokeColor(tintNS.withAlphaComponent(0.22 * seamAlpha).cgColor)
-            cg.setLineWidth(3.6)
+            cg.setStrokeColor(NSColor(srgbRed: 0.04, green: 0.07, blue: 0.14, alpha: 0.13 * seamAlpha).cgColor)
+            cg.setLineWidth(0.75)
             cg.strokePath()
 
+            if !reduceTransparency {
+                cg.addPath(seamPath)
+                cg.setStrokeColor(tintNS.withAlphaComponent(0.18 * seamAlpha).cgColor)
+                cg.setLineWidth(1.8)
+                cg.strokePath()
+            }
+
             cg.addPath(seamPath)
-            cg.setStrokeColor(NSColor.white.withAlphaComponent(0.84 * seamAlpha).cgColor)
-            cg.setLineWidth(1.2)
+            cg.setStrokeColor(NSColor.white.withAlphaComponent(0.76 * seamAlpha).cgColor)
+            cg.setLineWidth(0.85)
             cg.strokePath()
 
             let jPos = CGPoint(x: wPt.x + t.dx * w, y: wPt.y + t.dy * w)
             let jNeg = CGPoint(x: wPt.x - t.dx * w, y: wPt.y - t.dy * w)
             for corner in [jNeg, jPos] {
-                drawHotspot(at: corner, radius: 5.0, intensity: 0.50 * seamAlpha, in: cg)
+                let rx = corner.x - c.x
+                let ry = corner.y - c.y
+                let rLen = max(hypot(rx, ry), 1.0)
+                let align = max(0.0, (rx / rLen) * (-0.56) + (ry / rLen) * 0.80)
+                drawHotspot(at: corner, radius: 2.2, intensity: (0.20 + 0.16 * align) * seamAlpha, in: cg)
             }
         }
 
@@ -334,6 +384,12 @@ final class BubbleCohesionOverlayView: NSView {
         let n = pair.normal
         let t = pair.tangent
         let w = pair.chordHalfWidth
+        let isOverlapping = pair.gap <= 0.01 && w > 0.5 && contactBlend > 0.01
+
+        // Never draw floating white glue across empty air
+        if !isOverlapping && pair.gap >= 4.5 {
+            return
+        }
 
         let colorA = BubbleColor.isClear(pair.colorHexA)
             ? NSColor(srgbRed: 0.76, green: 0.90, blue: 1.0, alpha: 1.0)
@@ -348,7 +404,6 @@ final class BubbleCohesionOverlayView: NSView {
 
         let distA = max((mid.x - cA.x) * n.dx + (mid.y - cA.y) * n.dy, 0.001)
         let distB = max((cB.x - mid.x) * n.dx + (cB.y - mid.y) * n.dy, 0.001)
-        let isOverlapping = pair.gap <= 0.01 && w > 0.5
         let baseThetaA: CGFloat = isOverlapping ? atan2(w, distA) : 0
         let baseThetaB: CGFloat = isOverlapping ? atan2(w, distB) : 0
 
@@ -377,22 +432,22 @@ final class BubbleCohesionOverlayView: NSView {
             y: cB.y + (-n.dy * cosB - t.dy * sinB) * pair.radiusB
         )
 
-        // Exact C1 circle tangent vectors facing across the gap
+        // Exact C1 circle tangent vectors facing across the junction
         let tanAPos = CGVector(dx: n.dx * sinA - t.dx * cosA, dy: n.dy * sinA - t.dy * cosA)
         let tanANeg = CGVector(dx: n.dx * sinA + t.dx * cosA, dy: n.dy * sinA + t.dy * cosA)
         let tanBPos = CGVector(dx: n.dx * sinB + t.dx * cosB, dy: n.dy * sinB + t.dy * cosB)
         let tanBNeg = CGVector(dx: n.dx * sinB - t.dx * cosB, dy: n.dy * sinB - t.dy * cosB)
 
         let chordSpan = hypot(bPos.x - aPos.x, bPos.y - aPos.y)
-        let nominalH = max(chordSpan * 0.44, 2.5)
+        let nominalH = max(chordSpan * 0.42, 1.5)
         let hAAlong = pair.radiusA * sinA
         let hBAlong = pair.radiusB * sinB
         let waistFloor: CGFloat = isOverlapping
-            ? w * 0.72
-            : max(2.0, min(hAAlong, hBAlong) * (0.36 - 0.18 * min(pair.gap / 26.0, 1.0)))
+            ? w * 0.85
+            : max(1.4, min(hAAlong, hBAlong) * 0.30)
 
-        let maxHA = max(1.5, (hAAlong - waistFloor) / max(cosA, 0.25))
-        let maxHB = max(1.5, (hBAlong - waistFloor) / max(cosB, 0.25))
+        let maxHA = max(1.0, (hAAlong - waistFloor) / max(cosA, 0.25))
+        let maxHB = max(1.0, (hBAlong - waistFloor) / max(cosB, 0.25))
         let hA = min(nominalH, maxHA)
         let hB = min(nominalH, maxHB)
 
@@ -402,17 +457,17 @@ final class BubbleCohesionOverlayView: NSView {
         let c2Neg = CGPoint(x: bNeg.x - tanBNeg.dx * hB, y: bNeg.y - tanBNeg.dy * hB)
 
         let glassAlphaScale: CGFloat = reduceTransparency ? 0.55 : 1.0
-        let bridgeColors = [
-            NSColor.white.withAlphaComponent(0.28 * s * glassAlphaScale).cgColor,
-            blendColor.withAlphaComponent(0.16 * s * glassAlphaScale).cgColor,
-            NSColor.clear.cgColor
-        ] as CFArray
+        let kissFade: CGFloat = isOverlapping ? 1.0 : pow(max(0, 1.0 - pair.gap / 4.5), 2.0) * 0.42
 
-        // 1. Exterior liquid bridge / pocket fills (never overlapping bubble interiors)
         if isOverlapping {
             let jPos = CGPoint(x: mid.x + t.dx * w, y: mid.y + t.dy * w)
             let jNeg = CGPoint(x: mid.x - t.dx * w, y: mid.y - t.dy * w)
+            let sagCtrl = CGPoint(
+                x: mid.x + n.dx * (pair.laplaceSag * 2.0),
+                y: mid.y + n.dy * (pair.laplaceSag * 2.0)
+            )
 
+            // 1. Delicate concave Plateau border pockets at both triple junctions
             let pocketPos = CGMutablePath()
             pocketPos.move(to: aPos)
             pocketPos.addCurve(to: bPos, control1: c1Pos, control2: c2Pos)
@@ -451,16 +506,22 @@ final class BubbleCohesionOverlayView: NSView {
             )
             pocketNeg.closeSubpath()
 
+            let pocketColors = [
+                NSColor.white.withAlphaComponent(0.16 * s * glassAlphaScale).cgColor,
+                blendColor.withAlphaComponent(0.10 * s * glassAlphaScale).cgColor,
+                NSColor.clear.cgColor
+            ] as CFArray
+
             for (pocket, jPt) in [(pocketPos, jPos), (pocketNeg, jNeg)] {
                 cg.saveGState()
                 cg.addPath(pocket)
                 cg.clip()
                 if let grad = CGGradient(
                     colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                    colors: bridgeColors,
+                    colors: pocketColors,
                     locations: [0.0, 0.5, 1.0]
                 ) {
-                    let spread = max(hypot(bPos.x - aPos.x, bPos.y - aPos.y) * 0.85, 14.0)
+                    let spread = max(hypot(bPos.x - aPos.x, bPos.y - aPos.y) * 0.9, 6.0)
                     cg.drawRadialGradient(
                         grad,
                         startCenter: jPt,
@@ -468,6 +529,53 @@ final class BubbleCohesionOverlayView: NSView {
                         endCenter: jPt,
                         endRadius: spread,
                         options: [.drawsAfterEndLocation]
+                    )
+                }
+                cg.restoreGState()
+            }
+
+            // 2. Subtle inward glass-fold Fresnel shading on both sides of the shared septum
+            let septumAlpha = contactBlend * s
+            let foldDepth: CGFloat = 4.5
+            let circleA = CGPath(
+                ellipseIn: CGRect(x: cA.x - pair.radiusA, y: cA.y - pair.radiusA, width: pair.radiusA * 2.0, height: pair.radiusA * 2.0),
+                transform: nil
+            )
+            let circleB = CGPath(
+                ellipseIn: CGRect(x: cB.x - pair.radiusB, y: cB.y - pair.radiusB, width: pair.radiusB * 2.0, height: pair.radiusB * 2.0),
+                transform: nil
+            )
+
+            for (circlePath, sign, tint) in [(circleA, CGFloat(-1.0), colorA), (circleB, CGFloat(1.0), colorB)] {
+                let foldBand = CGMutablePath()
+                foldBand.move(to: jNeg)
+                foldBand.addQuadCurve(to: jPos, control: sagCtrl)
+                foldBand.addLine(to: CGPoint(x: jPos.x + n.dx * sign * foldDepth, y: jPos.y + n.dy * sign * foldDepth))
+                foldBand.addQuadCurve(
+                    to: CGPoint(x: jNeg.x + n.dx * sign * foldDepth, y: jNeg.y + n.dy * sign * foldDepth),
+                    control: CGPoint(x: sagCtrl.x + n.dx * sign * foldDepth, y: sagCtrl.y + n.dy * sign * foldDepth)
+                )
+                foldBand.closeSubpath()
+
+                cg.saveGState()
+                cg.addPath(circlePath)
+                cg.clip()
+                cg.addPath(foldBand)
+                cg.clip()
+                if let foldGrad = CGGradient(
+                    colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                    colors: [
+                        tint.withAlphaComponent(0.10 * septumAlpha * glassAlphaScale).cgColor,
+                        NSColor.white.withAlphaComponent(0.05 * septumAlpha * glassAlphaScale).cgColor,
+                        NSColor.clear.cgColor
+                    ] as CFArray,
+                    locations: [0.0, 0.45, 1.0]
+                ) {
+                    cg.drawLinearGradient(
+                        foldGrad,
+                        start: mid,
+                        end: CGPoint(x: mid.x + n.dx * sign * foldDepth, y: mid.y + n.dy * sign * foldDepth),
+                        options: []
                     )
                 }
                 cg.restoreGState()
@@ -498,10 +606,14 @@ final class BubbleCohesionOverlayView: NSView {
             cg.clip()
             if let grad = CGGradient(
                 colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                colors: bridgeColors,
+                colors: [
+                    NSColor.white.withAlphaComponent(0.14 * s * kissFade * glassAlphaScale).cgColor,
+                    blendColor.withAlphaComponent(0.08 * s * kissFade * glassAlphaScale).cgColor,
+                    NSColor.clear.cgColor
+                ] as CFArray,
                 locations: [0.0, 0.55, 1.0]
             ) {
-                let spread = max(hypot(bPos.x - aNeg.x, bPos.y - aNeg.y) * 0.65, 16.0)
+                let spread = max(hypot(bPos.x - aNeg.x, bPos.y - aNeg.y) * 0.65, 8.0)
                 cg.drawRadialGradient(
                     grad,
                     startCenter: mid,
@@ -514,7 +626,7 @@ final class BubbleCohesionOverlayView: NSView {
             cg.restoreGState()
         }
 
-        // 2. Outer concave meniscus rims
+        // 3. Outer concave Plateau border rims
         let meniscusRims = CGMutablePath()
         meniscusRims.move(to: aPos)
         meniscusRims.addCurve(to: bPos, control1: c1Pos, control2: c2Pos)
@@ -525,24 +637,20 @@ final class BubbleCohesionOverlayView: NSView {
         cg.setLineCap(.round)
         cg.setLineJoin(.round)
 
+        let rimAlpha = s * kissFade
         cg.addPath(meniscusRims)
-        cg.setStrokeColor(NSColor(srgbRed: 0.04, green: 0.07, blue: 0.14, alpha: 0.09 * s).cgColor)
-        cg.setLineWidth(2.2)
+        cg.setStrokeColor(NSColor(srgbRed: 0.04, green: 0.07, blue: 0.14, alpha: 0.12 * rimAlpha).cgColor)
+        cg.setLineWidth(1.2)
         cg.strokePath()
 
         cg.addPath(meniscusRims)
-        cg.setStrokeColor(blendColor.withAlphaComponent((reduceTransparency ? 0.15 : 0.24) * s).cgColor)
-        cg.setLineWidth(4.2)
+        cg.setStrokeColor(NSColor.white.withAlphaComponent(0.62 * rimAlpha).cgColor)
+        cg.setLineWidth(0.85)
         cg.strokePath()
 
-        cg.addPath(meniscusRims)
-        cg.setStrokeColor(NSColor.white.withAlphaComponent(0.76 * s).cgColor)
-        cg.setLineWidth(1.15)
-        cg.strokePath()
-
-        // 3. Shared Laplace-curved septum filament & triple-junction glints (smoothly faded by contactBlend)
+        // 4. Gossamer Laplace-curved shared septum & lighting-modulated triple-junction catch-lights
         let septumAlpha = contactBlend * s
-        if septumAlpha > 0.01 && w > 0.5 {
+        if isOverlapping && septumAlpha > 0.01 {
             let jPos = CGPoint(x: mid.x + t.dx * w, y: mid.y + t.dy * w)
             let jNeg = CGPoint(x: mid.x - t.dx * w, y: mid.y - t.dy * w)
             let sagCtrl = CGPoint(
@@ -554,24 +662,47 @@ final class BubbleCohesionOverlayView: NSView {
             septumPath.move(to: jNeg)
             septumPath.addQuadCurve(to: jPos, control: sagCtrl)
 
-            // Delicate iridescent soap-film bloom along shared septum
+            // Fine dark refractive TIR hairline
             cg.addPath(septumPath)
-            cg.setStrokeColor(NSColor(srgbRed: 0.92, green: 0.80, blue: 1.0, alpha: 0.16 * septumAlpha).cgColor)
-            cg.setLineWidth(4.8)
+            cg.setStrokeColor(NSColor(srgbRed: 0.04, green: 0.07, blue: 0.14, alpha: 0.14 * septumAlpha).cgColor)
+            cg.setLineWidth(0.75)
             cg.strokePath()
 
-            cg.addPath(septumPath)
-            cg.setStrokeColor(blendColor.withAlphaComponent((reduceTransparency ? 0.16 : 0.26) * septumAlpha).cgColor)
-            cg.setLineWidth(3.4)
-            cg.strokePath()
+            // Delicate thin-film spectral iridescence gradient along the shared soap film
+            if !reduceTransparency {
+                cg.saveGState()
+                cg.setLineWidth(2.0)
+                cg.setLineCap(.round)
+                cg.addPath(septumPath)
+                cg.replacePathWithStrokedPath()
+                cg.clip()
+                if let iridGrad = CGGradient(
+                    colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                    colors: [
+                        NSColor(srgbRed: 0.68, green: 0.92, blue: 1.00, alpha: 0.24 * septumAlpha).cgColor,
+                        NSColor(srgbRed: 0.96, green: 0.97, blue: 1.00, alpha: 0.20 * septumAlpha).cgColor,
+                        NSColor(srgbRed: 0.95, green: 0.78, blue: 0.98, alpha: 0.24 * septumAlpha).cgColor,
+                        NSColor(srgbRed: 0.72, green: 0.93, blue: 1.00, alpha: 0.22 * septumAlpha).cgColor
+                    ] as CFArray,
+                    locations: [0.0, 0.34, 0.68, 1.0]
+                ) {
+                    cg.drawLinearGradient(iridGrad, start: jNeg, end: jPos, options: [])
+                }
+                cg.restoreGState()
+            }
 
+            // Crisp specular soap-film highlight
             cg.addPath(septumPath)
-            cg.setStrokeColor(NSColor.white.withAlphaComponent(0.86 * septumAlpha).cgColor)
-            cg.setLineWidth(1.2)
+            cg.setStrokeColor(NSColor.white.withAlphaComponent(0.76 * septumAlpha).cgColor)
+            cg.setLineWidth(0.85)
             cg.strokePath()
 
             for cusp in [jNeg, jPos] {
-                drawHotspot(at: cusp, radius: 5.5, intensity: 0.54 * septumAlpha, in: cg)
+                let rx = cusp.x - mid.x
+                let ry = cusp.y - mid.y
+                let rLen = max(hypot(rx, ry), 1.0)
+                let align = max(0.0, (rx / rLen) * (-0.56) + (ry / rLen) * 0.80)
+                drawHotspot(at: cusp, radius: 2.4, intensity: (0.22 + 0.18 * align) * septumAlpha, in: cg)
             }
         }
 
@@ -681,9 +812,209 @@ final class BubbleCohesionOverlayView: NSView {
 
 // MARK: - Persistent Top-Left Wooden Stick Overlay
 
+/// Pre-renders a 3x-supersampled cylindrical 3D turned-walnut & whittled-maple stick sprite
+/// with wrapping wood grain, scalloped knife-whittled collar, brushed-brass inlay band,
+/// carved grip grooves, satin oiled-wood specular sheen, and burnished tip.
+private enum WoodenStickArtCache {
+    static let spriteRect = CGRect(x: -48.0, y: -8.0, width: 106.0, height: 16.0)
+    static let supersample: Int = 3
+    static let image: CGImage? = renderStickSprite()
+
+    private static func profileRadius(at x: Float) -> Float? {
+        let buttEnd: Float = -43.2
+        let pommelR: Float = 4.4
+        let pommelCenter: Float = buttEnd + pommelR // -38.8
+        let shoulderX: Float = 31.68
+        let shoulderR: Float = 3.55
+        let tipEnd: Float = 52.8
+        let tipR: Float = 0.42
+
+        if x < buttEnd || x > tipEnd { return nil }
+
+        if x < pommelCenter {
+            let dx = x - pommelCenter
+            let rSq = pommelR * pommelR - dx * dx
+            return rSq > 0 ? sqrt(rSq) : nil
+        }
+
+        if x <= shoulderX {
+            let t = (x - pommelCenter) / (shoulderX - pommelCenter)
+            // Gentle palm swell + micro-groove indentations
+            var r = pommelR + (shoulderR - pommelR) * t + 0.24 * sin(t * Float.pi)
+            let g1 = exp(-pow((x + 33.2) / 0.34, 2.0)) * 0.22
+            let g2 = exp(-pow((x + 23.6) / 0.34, 2.0)) * 0.22
+            r -= (g1 + g2)
+            return r
+        }
+
+        let tipCapCenter = tipEnd - tipR
+        if x <= tipCapCenter {
+            let u = (x - shoulderX) / (tipCapCenter - shoulderX)
+            return shoulderR + (tipR - shoulderR) * u
+        }
+
+        let dx = x - tipCapCenter
+        let rSq = tipR * tipR - dx * dx
+        return rSq > 0 ? sqrt(rSq) : nil
+    }
+
+    private static func renderStickSprite() -> CGImage? {
+        let scale = Float(supersample)
+        let w = Int(spriteRect.width) * supersample   // 318
+        let h = Int(spriteRect.height) * supersample  // 48
+        var bytes = [UInt8](repeating: 0, count: w * h * 4)
+
+        let minX = Float(spriteRect.minX)
+        let maxY = Float(spriteRect.maxY)
+        let invScale = 1.0 / scale
+        let pixelAA: Float = 0.72 * invScale
+
+        // Studio upper-right key light (consistent with desktop bubble lighting)
+        let lx: Float = 0.16, ly: Float = 0.78, lz: Float = 0.605
+        let hx: Float = lx, hy: Float = ly, hz: Float = lz + 1.0
+        let hLen = sqrt(hx * hx + hy * hy + hz * hz)
+        let hnx = hx / hLen, hny = hy / hLen, hnz = hz / hLen
+
+        @inline(__always)
+        func smoothstep(_ e0: Float, _ e1: Float, _ x: Float) -> Float {
+            let span = e1 - e0
+            if abs(span) < 1e-6 { return x >= e1 ? 1.0 : 0.0 }
+            let t = min(max((x - e0) / span, 0.0), 1.0)
+            return t * t * (3.0 - 2.0 * t)
+        }
+
+        @inline(__always)
+        func mix(_ a: Float, _ b: Float, _ t: Float) -> Float {
+            a + (b - a) * min(max(t, 0.0), 1.0)
+        }
+
+        for py in 0..<h {
+            // CGImage row 0 draws at spriteRect.maxY (+y up in AppKit)
+            let y = maxY - (Float(py) + 0.5) * invScale
+            let rowBase = py * w * 4
+
+            for px in 0..<w {
+                let x = minX + (Float(px) + 0.5) * invScale
+                guard let r = profileRadius(at: x), r > 0.05 else { continue }
+                let absY = abs(y)
+                if absY >= r + pixelAA { continue }
+
+                let aa = smoothstep(r + pixelAA, r - pixelAA, absY)
+                if aa <= 0.001 { continue }
+
+                let nyLocal = min(max(y / r, -1.0), 1.0)
+                let nzRaw = sqrt(max(0.0, 1.0 - nyLocal * nyLocal))
+
+                // Approximate axial slope dr/dx for true 3D conical & grooved shading
+                let eps: Float = 0.12
+                let rPlus = profileRadius(at: x + eps) ?? 0.0
+                let rMinus = profileRadius(at: x - eps) ?? 0.0
+                let drdx = (rPlus - rMinus) / (2.0 * eps)
+                let nxRaw = -drdx * 0.65
+
+                let nLen = max(sqrt(nxRaw * nxRaw + nyLocal * nyLocal + nzRaw * nzRaw), 1e-5)
+                let nx = nxRaw / nLen
+                let ny = nyLocal / nLen
+                let nz = nzRaw / nLen
+
+                let theta = asin(nyLocal) // -pi/2 ... +pi/2
+
+                // Scalloped knife-whittled boundary between walnut shaft & pale maple tip
+                let scallopX: Float = 31.68 + 2.0 * sin(theta * 3.0 + 0.35) + 0.55 * cos(theta * 5.0)
+                let tipMask = smoothstep(scallopX - 0.35, scallopX + 0.35, x)
+
+                // Brushed brass inlay collar near butt (-30.6 ... -26.2)
+                let brassIn = smoothstep(-30.75, -30.45, x) * (1.0 - smoothstep(-26.35, -26.05, x))
+                let brassEdgeAO = (exp(-pow((x + 30.6) / 0.24, 2.0)) + exp(-pow((x + 26.2) / 0.24, 2.0))) * 0.42
+
+                // Carved grip V-grooves AO
+                let grooveAO = (exp(-pow((x + 33.2) / 0.36, 2.0)) + exp(-pow((x + 23.6) / 0.36, 2.0))) * 0.48
+                let collarStepAO = exp(-pow((x - (scallopX - 0.55)) / 0.55, 2.0)) * 0.26 * (1.0 - tipMask)
+
+                // 1. Walnut wood grain
+                let grainWarp = 0.85 * sin(x * 0.068 + theta * 1.4) + 0.35 * cos(x * 0.14 - theta * 2.0)
+                let ringWave = sin((theta * 2.7 + grainWarp) * 2.2) * 0.5 + 0.5
+                let poreWave = sin(x * 0.44 + theta * 11.5 + grainWarp * 2.8) * 0.5 + 0.5
+                let woodTone = min(max(ringWave * 0.78 + poreWave * 0.22, 0.0), 1.0)
+
+                let walnutR = mix(0.24, 0.68, woodTone)
+                let walnutG = mix(0.12, 0.43, woodTone)
+                let walnutB = mix(0.05, 0.20, woodTone)
+
+                // 2. Freshly whittled maple tip + burnished hardened point
+                let tipFiber = sin(theta * 9.5 + x * 0.16) * 0.5 + 0.5
+                var tipR = mix(0.86, 0.97, tipFiber)
+                var tipG = mix(0.74, 0.90, tipFiber)
+                var tipB = mix(0.55, 0.77, tipFiber)
+                let pointBurnish = smoothstep(48.6, 52.4, x)
+                tipR = mix(tipR, 0.24, pointBurnish)
+                tipG = mix(tipG, 0.16, pointBurnish)
+                tipB = mix(tipB, 0.11, pointBurnish)
+
+                var baseR = mix(walnutR, tipR, tipMask)
+                var baseG = mix(walnutG, tipG, tipMask)
+                var baseB = mix(walnutB, tipB, tipMask)
+
+                // 3. Brushed champagne-brass collar
+                if brassIn > 0.001 {
+                    let brush = sin(theta * 30.0) * 0.035 + sin(x * 8.0) * 0.015
+                    let bR = min(max(0.87 + brush, 0.0), 1.0)
+                    let bG = min(max(0.73 + brush * 0.85, 0.0), 1.0)
+                    let bB = min(max(0.45 + brush * 0.6, 0.0), 1.0)
+                    baseR = mix(baseR, bR, brassIn)
+                    baseG = mix(baseG, bG, brassIn)
+                    baseB = mix(baseB, bB, brassIn)
+                }
+
+                // 4. Studio lighting: Lambertian diffuse + warm underside bounce + satin specular
+                let ndotl = max(0.0, nx * lx + ny * ly + nz * lz)
+                let bounce = max(0.0, -ny) * 0.16
+                let ao = max(0.35, 1.0 - grooveAO - brassEdgeAO - collarStepAO)
+                let diffuse = (0.34 + 0.74 * ndotl + bounce) * ao
+
+                let ndoth = max(0.0, nx * hnx + ny * hny + nz * hnz)
+                let woodSpec = pow(ndoth, 18.0) * mix(0.24, 0.12, tipMask) * ao
+                let brassSpec = pow(ndoth, 42.0) * 0.62 * brassIn
+                let spec = woodSpec + brassSpec
+
+                // Subtle rim Fresnel kiss on upper & lower silhouette
+                let rimLight = pow(1.0 - nz, 3.0) * (ny > 0 ? 0.16 : 0.06)
+
+                let litR = min(max(baseR * diffuse + spec + rimLight, 0.0), 1.0)
+                let litG = min(max(baseG * diffuse + spec * 0.96 + rimLight * 0.95, 0.0), 1.0)
+                let litB = min(max(baseB * diffuse + spec * 0.88 + rimLight * 0.85, 0.0), 1.0)
+
+                let outA = min(max(aa, 0.0), 1.0)
+                let idx = rowBase + px * 4
+                bytes[idx] = UInt8((litR * outA * 255.0 + 0.5).rounded(.down))
+                bytes[idx + 1] = UInt8((litG * outA * 255.0 + 0.5).rounded(.down))
+                bytes[idx + 2] = UInt8((litB * outA * 255.0 + 0.5).rounded(.down))
+                bytes[idx + 3] = UInt8((outA * 255.0 + 0.5).rounded(.down))
+            }
+        }
+
+        let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let provider = CGDataProvider(data: Data(bytes) as CFData) else { return nil }
+        return CGImage(
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: w * 4,
+            space: colorSpace,
+            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue).union(.byteOrder32Big),
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        )
+    }
+}
+
 /// Renders the handcrafted wooden stick resting in the top-left corner, its hold-charge
-/// progress ring, magnetic aim reticle/trajectory, aerodynamic flight streaks, and wood grain.
+/// progress ring, manual trajectory guide, aerodynamic flight streaks, and turned wood grain.
 final class WoodenStickOverlayView: NSView {
+    var isStickEnabled: Bool = true
     var stick: WoodenStickModel = WoodenStickModel()
     var stageOrigin: CGPoint = .zero
     var isHovered: Bool = false
@@ -708,16 +1039,18 @@ final class WoodenStickOverlayView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard let cg = NSGraphicsContext.current?.cgContext, stick.opacity > 0.01 else { return }
+        guard isStickEnabled,
+              let cg = NSGraphicsContext.current?.cgContext,
+              stick.opacity > 0.01 else { return }
 
         let stickPos = toStage(stick.position)
 
-        // 1. Target reticle & aim dotted guide while charging & armed (or manual aiming)
+        // 1. Subtle fading manual trajectory guide while charging & armed (or manual aiming)
         if stick.isCharging && (stick.isArmed || stick.hasManualAim) {
             drawAimGuide(from: toStage(stick.tipPosition), in: cg)
         }
 
-        // 2. Circular charge ring around stick anchor
+        // 2. Refined circular charge ring around stick anchor
         if stick.isCharging {
             drawChargeRing(around: stickPos, in: cg)
         }
@@ -727,80 +1060,84 @@ final class WoodenStickOverlayView: NSView {
             drawFlightTrail(in: cg)
         }
 
-        // 4. Handcrafted wooden stick body
+        // 4. Handcrafted 3D turned-walnut & maple wooden stick body
         drawWoodenStick(at: stickPos, in: cg)
     }
 
     private func drawAimGuide(from tip: CGPoint, in cg: CGContext) {
-        let guideColor = stick.isArmed
-            ? NSColor(srgbRed: 1.0, green: 0.78, blue: 0.34, alpha: 0.85)
-            : NSColor.white.withAlphaComponent(0.55)
+        let dir = CGVector(dx: cos(stick.angle), dy: sin(stick.angle))
+        let totalLength: CGFloat = 290.0
+        let stepSpacing: CGFloat = 14.0
+        let dashLength: CGFloat = 6.0
+        let baseAlpha: CGFloat = stick.isArmed ? 0.74 : 0.44
 
         cg.saveGState()
         cg.setLineCap(.round)
 
-        if let targetScreenPt = stick.lockedTargetPoint {
-            let targetPt = toStage(targetScreenPt)
-            let ringR = (targetRadius ?? 48.0) + (stick.isArmed ? 7.0 : 4.0)
+        var dist: CGFloat = 8.0
+        while dist < totalLength {
+            let t = dist / totalLength
+            let fade = pow(1.0 - t, 1.35)
+            let p0 = CGPoint(x: tip.x + dir.dx * dist, y: tip.y + dir.dy * dist)
+            let p1 = CGPoint(x: tip.x + dir.dx * (dist + dashLength), y: tip.y + dir.dy * (dist + dashLength))
 
-            // Dotted guide line from tip to locked bubble perimeter
-            cg.setStrokeColor(guideColor.withAlphaComponent(stick.isArmed ? 0.65 : 0.35).cgColor)
-            cg.setLineWidth(1.5)
-            cg.setLineDash(phase: 0, lengths: [5, 6])
-            cg.move(to: tip)
-            cg.addLine(to: targetPt)
+            // Subtle dark contrast backing for light wallpapers
+            cg.move(to: p0)
+            cg.addLine(to: p1)
+            cg.setStrokeColor(NSColor.black.withAlphaComponent(0.18 * baseAlpha * fade).cgColor)
+            cg.setLineWidth(2.4)
             cg.strokePath()
 
-            // Target reticle ring
-            cg.setLineDash(phase: 0, lengths: [])
-            let ringRect = CGRect(
-                x: targetPt.x - ringR,
-                y: targetPt.y - ringR,
-                width: ringR * 2.0,
-                height: ringR * 2.0
-            )
-            cg.setStrokeColor(guideColor.cgColor)
-            cg.setLineWidth(stick.isArmed ? 2.0 : 1.2)
-            cg.strokeEllipse(in: ringRect)
-        } else {
-            let endPt = CGPoint(
-                x: tip.x + cos(stick.angle) * 260.0,
-                y: tip.y + sin(stick.angle) * 260.0
-            )
-            cg.setStrokeColor(guideColor.withAlphaComponent(0.48).cgColor)
-            cg.setLineWidth(1.4)
-            cg.setLineDash(phase: 0, lengths: [5, 6])
-            cg.move(to: tip)
-            cg.addLine(to: endPt)
+            // Crisp warm-champagne / luminous-white guide dash
+            let coreColor = stick.isArmed
+                ? NSColor(srgbRed: 1.0, green: 0.86, blue: 0.56, alpha: baseAlpha * fade)
+                : NSColor.white.withAlphaComponent(baseAlpha * fade)
+            cg.move(to: p0)
+            cg.addLine(to: p1)
+            cg.setStrokeColor(coreColor.cgColor)
+            cg.setLineWidth(1.3)
             cg.strokePath()
+
+            dist += stepSpacing
         }
 
         cg.restoreGState()
     }
 
     private func drawChargeRing(around center: CGPoint, in cg: CGContext) {
-        let ringR: CGFloat = 24.0
+        let ringR: CGFloat = 22.0
+        let trackRect = CGRect(x: center.x - ringR, y: center.y - ringR, width: ringR * 2.0, height: ringR * 2.0)
+
         cg.saveGState()
         cg.setLineCap(.round)
 
-        // Subtle track
-        cg.setStrokeColor(NSColor.white.withAlphaComponent(0.24).cgColor)
-        cg.setLineWidth(2.6)
-        cg.strokeEllipse(
-            in: CGRect(x: center.x - ringR, y: center.y - ringR, width: ringR * 2.0, height: ringR * 2.0)
-        )
+        // Contrast hairline backing + translucent glass track
+        cg.setStrokeColor(NSColor.black.withAlphaComponent(0.16).cgColor)
+        cg.setLineWidth(2.8)
+        cg.strokeEllipse(in: trackRect)
+
+        cg.setStrokeColor(NSColor.white.withAlphaComponent(0.28).cgColor)
+        cg.setLineWidth(1.6)
+        cg.strokeEllipse(in: trackRect)
 
         // Progress arc from top clockwise
         let startAngle: CGFloat = .pi * 0.5
         let endAngle = startAngle - stick.charge * 2.0 * .pi
-        let arcColor = stick.isArmed
-            ? NSColor(srgbRed: 1.0, green: 0.76, blue: 0.28, alpha: 0.95)
-            : NSColor.white.withAlphaComponent(0.88)
-
-        cg.addArc(center: center, radius: ringR, startAngle: startAngle, endAngle: endAngle, clockwise: true)
-        cg.setStrokeColor(arcColor.cgColor)
-        cg.setLineWidth(3.0)
-        cg.strokePath()
+        if stick.charge > 0.005 {
+            if stick.isArmed {
+                cg.addArc(center: center, radius: ringR, startAngle: startAngle, endAngle: endAngle, clockwise: true)
+                cg.setStrokeColor(NSColor(srgbRed: 1.0, green: 0.82, blue: 0.42, alpha: 0.28).cgColor)
+                cg.setLineWidth(4.8)
+                cg.strokePath()
+            }
+            let arcColor = stick.isArmed
+                ? NSColor(srgbRed: 1.0, green: 0.84, blue: 0.46, alpha: 0.96)
+                : NSColor.white.withAlphaComponent(0.90)
+            cg.addArc(center: center, radius: ringR, startAngle: startAngle, endAngle: endAngle, clockwise: true)
+            cg.setStrokeColor(arcColor.cgColor)
+            cg.setLineWidth(2.2)
+            cg.strokePath()
+        }
 
         cg.restoreGState()
     }
@@ -828,19 +1165,20 @@ final class WoodenStickOverlayView: NSView {
         let shoulderX = len * 0.33
         let tipX = len * 0.55
 
-        let buttR: CGFloat = 4.3
-        let shoulderR: CGFloat = 3.5
-        let tipR: CGFloat = 0.55
+        let buttR: CGFloat = 4.4
+        let shoulderR: CGFloat = 3.55
+        let tipR: CGFloat = 0.42
 
         // Subtle armed micro-tremor for tactile tension
         var tremor = CGPoint.zero
         if stick.isCharging && stick.isArmed && !reduceMotion {
             let phase = CACurrentMediaTime() * 52.0
-            let amp = 0.8 + 0.9 * stick.charge
+            let amp = 0.75 + 0.85 * stick.charge
             tremor = CGPoint(x: CGFloat(sin(phase)) * amp, y: CGFloat(cos(phase * 1.3)) * amp)
         }
 
         let hoverScale: CGFloat = (isHovered && stick.phase == .idle) ? 1.06 : 1.0
+        let lifted = isHovered || stick.isCharging || stick.phase == .flying
 
         cg.saveGState()
         cg.setAlpha(stick.opacity)
@@ -848,121 +1186,57 @@ final class WoodenStickOverlayView: NSView {
         cg.rotate(by: stick.angle)
         cg.scaleBy(x: hoverScale, y: hoverScale)
 
-        // Full stick silhouette path
-        let fullPath = CGMutablePath()
-        fullPath.move(to: CGPoint(x: buttX + 2.0, y: buttR))
-        fullPath.addLine(to: CGPoint(x: shoulderX, y: shoulderR))
-        fullPath.addLine(to: CGPoint(x: tipX, y: tipR))
-        fullPath.addArc(
-            center: CGPoint(x: tipX, y: 0),
+        // Silhouette path used strictly for accurate dual drop shadows
+        let shadowPath = CGMutablePath()
+        shadowPath.move(to: CGPoint(x: buttX + buttR, y: buttR))
+        shadowPath.addLine(to: CGPoint(x: shoulderX, y: shoulderR))
+        shadowPath.addLine(to: CGPoint(x: tipX - tipR, y: tipR))
+        shadowPath.addArc(
+            center: CGPoint(x: tipX - tipR, y: 0),
             radius: tipR,
             startAngle: .pi * 0.5,
             endAngle: -.pi * 0.5,
             clockwise: true
         )
-        fullPath.addLine(to: CGPoint(x: shoulderX, y: -shoulderR))
-        fullPath.addLine(to: CGPoint(x: buttX + 2.0, y: -buttR))
-        fullPath.addArc(
-            center: CGPoint(x: buttX + 2.0, y: 0),
+        shadowPath.addLine(to: CGPoint(x: shoulderX, y: -shoulderR))
+        shadowPath.addLine(to: CGPoint(x: buttX + buttR, y: -buttR))
+        shadowPath.addArc(
+            center: CGPoint(x: buttX + buttR, y: 0),
             radius: buttR,
             startAngle: -.pi * 0.5,
             endAngle: .pi * 0.5,
             clockwise: true
         )
-        fullPath.closeSubpath()
+        shadowPath.closeSubpath()
 
-        // 1. Soft drop shadow
+        // 1. Two-tier shadow: wide floating ambient shadow + crisp contact occlusion shadow
         cg.saveGState()
         cg.setShadow(
-            offset: CGSize(width: 0, height: -2.5),
-            blur: isHovered ? 8.0 : 5.0,
-            color: NSColor.black.withAlphaComponent(0.32).cgColor
+            offset: CGSize(width: 0, height: lifted ? -4.2 : -2.6),
+            blur: lifted ? 10.0 : 6.5,
+            color: NSColor.black.withAlphaComponent(lifted ? 0.30 : 0.24).cgColor
         )
-        cg.setFillColor(NSColor(srgbRed: 0.45, green: 0.28, blue: 0.14, alpha: 1.0).cgColor)
-        cg.addPath(fullPath)
+        cg.setFillColor(NSColor.black.cgColor)
+        cg.addPath(shadowPath)
         cg.fillPath()
         cg.restoreGState()
 
-        // 2. Cylindrical oak/walnut shaft gradient
         cg.saveGState()
-        cg.addPath(fullPath)
-        cg.clip()
-
-        if let shaftGrad = CGGradient(
-            colorsSpace: CGColorSpaceCreateDeviceRGB(),
-            colors: [
-                NSColor(srgbRed: 0.90, green: 0.71, blue: 0.46, alpha: 1.0).cgColor,
-                NSColor(srgbRed: 0.72, green: 0.48, blue: 0.25, alpha: 1.0).cgColor,
-                NSColor(srgbRed: 0.50, green: 0.30, blue: 0.13, alpha: 1.0).cgColor,
-                NSColor(srgbRed: 0.36, green: 0.20, blue: 0.08, alpha: 1.0).cgColor
-            ] as CFArray,
-            locations: [0.0, 0.32, 0.72, 1.0]
-        ) {
-            cg.drawLinearGradient(
-                shaftGrad,
-                start: CGPoint(x: 0, y: buttR),
-                end: CGPoint(x: 0, y: -buttR),
-                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-            )
-        }
-
-        // Subtle curved wood-grain streaks
-        cg.setStrokeColor(NSColor(srgbRed: 0.28, green: 0.15, blue: 0.06, alpha: 0.35).cgColor)
-        cg.setLineWidth(0.75)
-        for (yOff, bend) in [(1.4, 0.5), (-0.4, -0.4), (-1.9, 0.3)] as [(CGFloat, CGFloat)] {
-            cg.move(to: CGPoint(x: buttX + 4.0, y: yOff))
-            cg.addQuadCurve(
-                to: CGPoint(x: shoulderX - 2.0, y: yOff * 0.8),
-                control: CGPoint(x: 0, y: yOff + bend)
-            )
-            cg.strokePath()
-        }
-
-        // Decorative carved grip bands near butt
-        cg.setStrokeColor(NSColor(srgbRed: 0.24, green: 0.13, blue: 0.05, alpha: 0.55).cgColor)
-        cg.setLineWidth(1.2)
-        for bandX in [buttX + 10.0, buttX + 15.0] {
-            cg.move(to: CGPoint(x: bandX, y: buttR))
-            cg.addLine(to: CGPoint(x: bandX, y: -buttR))
-            cg.strokePath()
-        }
-
-        // 3. Freshly whittled pale cream conical tip
-        let tipPath = CGMutablePath()
-        tipPath.move(to: CGPoint(x: shoulderX, y: shoulderR))
-        tipPath.addLine(to: CGPoint(x: tipX + 1.0, y: tipR))
-        tipPath.addLine(to: CGPoint(x: tipX + 1.0, y: -tipR))
-        tipPath.addLine(to: CGPoint(x: shoulderX, y: -shoulderR))
-        tipPath.closeSubpath()
-
-        cg.addPath(tipPath)
-        cg.clip()
-        if let tipGrad = CGGradient(
-            colorsSpace: CGColorSpaceCreateDeviceRGB(),
-            colors: [
-                NSColor(srgbRed: 0.98, green: 0.92, blue: 0.80, alpha: 1.0).cgColor,
-                NSColor(srgbRed: 0.88, green: 0.74, blue: 0.52, alpha: 1.0).cgColor,
-                NSColor(srgbRed: 0.68, green: 0.50, blue: 0.30, alpha: 1.0).cgColor
-            ] as CFArray,
-            locations: [0.0, 0.52, 1.0]
-        ) {
-            cg.drawLinearGradient(
-                tipGrad,
-                start: CGPoint(x: 0, y: shoulderR),
-                end: CGPoint(x: 0, y: -shoulderR),
-                options: [.drawsBeforeStartLocation, .drawsAfterEndLocation]
-            )
-        }
+        cg.setShadow(
+            offset: CGSize(width: 0, height: -1.1),
+            blur: 2.2,
+            color: NSColor.black.withAlphaComponent(0.18).cgColor
+        )
+        cg.setFillColor(NSColor.black.cgColor)
+        cg.addPath(shadowPath)
+        cg.fillPath()
         cg.restoreGState()
 
-        // Crisp bevel outline & sharp needle point glint
-        cg.addPath(fullPath)
-        cg.setStrokeColor(NSColor.white.withAlphaComponent(0.28).cgColor)
-        cg.setLineWidth(0.6)
-        cg.strokePath()
-
-        cg.setFillColor(NSColor.white.withAlphaComponent(0.92).cgColor)
-        cg.fillEllipse(in: CGRect(x: tipX - 1.1, y: -0.6, width: 1.8, height: 1.8))
+        // 2. Crisp 3x-supersampled cylindrical walnut & maple wood sprite
+        if let sprite = WoodenStickArtCache.image {
+            cg.interpolationQuality = .high
+            cg.draw(sprite, in: WoodenStickArtCache.spriteRect)
+        }
 
         cg.restoreGState()
     }

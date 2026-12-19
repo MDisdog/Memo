@@ -56,8 +56,14 @@ enum BubblePhysicsTuning {
     static let edgeGlideDamping: CGFloat = 0.55
     /// Normal approach speeds below this threshold (`pt/s`) settle cleanly without micro-chatter.
     static let restingBounceCutoff: CGFloat = 45.0
-    /// Exponential decay rate (`1/s`) for elastic impact wobble (~120 ms rebound back to round).
-    static let impactWobbleDecayRate: CGFloat = 20.0
+    /// Natural angular frequency (`rad/s`) for basketball-like elastic impact compression.
+    static let impactSpringOmega: CGFloat = 32.0
+    /// Underdamped ratio (`ζ < 1`) giving a crisp ~18% rebound past spherical before settling.
+    static let impactSpringDamping: CGFloat = 0.48
+    /// Minimum normal approach speed (`pt/s`) that triggers visible impact compression.
+    static let impactMinApproachSpeed: CGFloat = 38.0
+    /// Reference approach speed (`pt/s`) at which compression reaches peak design amplitude.
+    static let impactReferenceSpeed: CGFloat = 680.0
     /// Speed threshold below which a supported body is considered stationary.
     static let sleepSpeed: CGFloat = 1.2
     /// Consecutive low-motion steps required to sleep when gravity is actively tilting.
@@ -71,7 +77,12 @@ enum BubblePhysicsTuning {
     /// Surface separation required to detach cohered bubbles cleanly.
     static let bubbleCohesionBreakaway: CGFloat = 30.0
     /// Maximum relative approach speed (`pt/s`) captured by bubble-to-bubble cohesion.
-    static let bubbleCohesionCaptureSpeed: CGFloat = 52.0
+    static let bubbleCohesionCaptureSpeed: CGFloat = 140.0
+    /// Minimum relative normal collision speed (`pt/s`) required for two bubbles to rebound
+    /// elastically apart when cohesion is enabled; softer impacts stick together.
+    static let bubbleBounceSpeedThreshold: CGFloat = 260.0
+    /// Relative separation speed (`pt/s`) sufficient to break an existing bubble-to-bubble bond.
+    static let bubbleCohesionBreakawaySpeed: CGFloat = 140.0
     /// Exponential pull rate (`1/s`) drawing slowly touching bubbles into meniscus contact.
     static let bubbleCohesionPullRate: CGFloat = 7.5
     /// Cooldown (`s`) after an energetic bubble-to-bubble bounce during which cohesion stays off.
@@ -102,13 +113,20 @@ struct BubbleBody: Equatable {
     var velocity: CGVector = .zero
     var radius: CGFloat
     var isDragging: Bool = false
+    /// When `true` (e.g. while the detail card is open), the bubble stays locked in place
+    /// as a kinematic collider so other bubbles bounce off it realistically.
+    var isLocked: Bool = false
     var adheredEdge: BubbleEdge?
     /// Visual meniscus edge deformation in `0...1`.
     var squish: CGFloat = 0
-    /// Elastic liquid-glass collision wobble in `0...1`.
+    /// Elastic liquid-glass collision wobble in `-0.45...1.0` (`> 0` compressed, `< 0` rebound elongation).
     var impactSquish: CGFloat = 0
+    /// Instantaneous rate of change (`1/s`) of `impactSquish` for damped spring rebound.
+    var impactSquishVelocity: CGFloat = 0
     /// Collision contact axis in radians for directional impact wobble.
     var impactAngle: CGFloat = 0
+    /// Outward unit normal from bubble center toward the impact surface or neighbor.
+    var impactNormal: CGVector = .zero
     /// Smoothed cursor velocity (`pt/s`) while actively dragged.
     var pointerVelocity: CGVector = .zero
     /// Previous step position for swept kinematic dragging.
@@ -127,8 +145,8 @@ struct BubbleBody: Equatable {
     /// Mass is proportional to 2D bubble area (`πr²`, constant factor omitted).
     var mass: CGFloat { max(radius * radius, 1.0) }
 
-    /// Dragged bubbles act with infinite effective mass so collisions transfer full momentum to neighbors.
-    var inverseMass: CGFloat { isDragging ? 0 : 1.0 / mass }
+    /// Dragged and locked bubbles act with infinite effective mass so collisions transfer full momentum cleanly.
+    var inverseMass: CGFloat { (isDragging || isLocked) ? 0 : 1.0 / mass }
 
     var speed: CGFloat { hypot(velocity.dx, velocity.dy) }
 
@@ -138,10 +156,13 @@ struct BubbleBody: Equatable {
         velocity: CGVector = .zero,
         radius: CGFloat,
         isDragging: Bool = false,
+        isLocked: Bool = false,
         adheredEdge: BubbleEdge? = nil,
         squish: CGFloat = 0,
         impactSquish: CGFloat = 0,
+        impactSquishVelocity: CGFloat = 0,
         impactAngle: CGFloat = 0,
+        impactNormal: CGVector = .zero,
         pointerVelocity: CGVector = .zero,
         lastDragPosition: CGPoint? = nil,
         bounceCooldown: TimeInterval = 0,
@@ -155,10 +176,13 @@ struct BubbleBody: Equatable {
         self.velocity = velocity
         self.radius = radius
         self.isDragging = isDragging
+        self.isLocked = isLocked
         self.adheredEdge = adheredEdge
         self.squish = squish
         self.impactSquish = impactSquish
+        self.impactSquishVelocity = impactSquishVelocity
         self.impactAngle = impactAngle
+        self.impactNormal = impactNormal
         self.pointerVelocity = pointerVelocity
         self.lastDragPosition = lastDragPosition
         self.bounceCooldown = bounceCooldown
@@ -266,10 +290,11 @@ private final class Box2DSimulation {
                     handlesByID[body.id] = handle
                 }
 
-                let desiredType: b2BodyType = body.isDragging ? b2_kinematicBody : b2_dynamicBody
+                let isKinematic = body.isDragging || body.isLocked
+                let desiredType: b2BodyType = isKinematic ? b2_kinematicBody : b2_dynamicBody
                 if b2Body_GetType(handle.bodyId) != desiredType {
                     b2Body_SetType(handle.bodyId, desiredType)
-                    b2Body_SetLinearDamping(handle.bodyId, body.isDragging ? 0.0 : BubblePhysicsTuning.box2DLinearDamping)
+                    b2Body_SetLinearDamping(handle.bodyId, isKinematic ? 0.0 : BubblePhysicsTuning.box2DLinearDamping)
                     if desiredType == b2_dynamicBody {
                         b2Body_ApplyMassFromShapes(handle.bodyId)
                     }
@@ -280,19 +305,25 @@ private final class Box2DSimulation {
                     b2Body_SetTransform(handle.bodyId, posMeters, identityRot)
                 }
 
-                if !body.isDragging {
+                if body.isLocked && !body.isDragging {
+                    let curVel = b2Body_GetLinearVelocity(handle.bodyId)
+                    if abs(curVel.x) > 1e-4 || abs(curVel.y) > 1e-4 {
+                        b2Body_SetLinearVelocity(handle.bodyId, b2Vec2(x: 0, y: 0))
+                    }
+                } else if !body.isDragging {
                     let curVel = b2Body_GetLinearVelocity(handle.bodyId)
                     if abs(curVel.x - velMeters.x) > 1e-4 || abs(curVel.y - velMeters.y) > 1e-4 {
                         b2Body_SetLinearVelocity(handle.bodyId, velMeters)
                     }
                 }
             } else {
+                let isKinematic = body.isDragging || body.isLocked
                 var bodyDef = b2DefaultBodyDef()
-                bodyDef.type = body.isDragging ? b2_kinematicBody : b2_dynamicBody
+                bodyDef.type = isKinematic ? b2_kinematicBody : b2_dynamicBody
                 bodyDef.position = posMeters
                 bodyDef.rotation = identityRot
-                bodyDef.linearVelocity = body.isDragging ? b2Vec2(x: 0, y: 0) : velMeters
-                bodyDef.linearDamping = body.isDragging ? 0.0 : BubblePhysicsTuning.box2DLinearDamping
+                bodyDef.linearVelocity = isKinematic ? b2Vec2(x: 0, y: 0) : velMeters
+                bodyDef.linearDamping = isKinematic ? 0.0 : BubblePhysicsTuning.box2DLinearDamping
                 bodyDef.fixedRotation = true
                 bodyDef.isBullet = true
                 let b2Id = b2CreateBody(worldId, &bodyDef)
@@ -450,6 +481,19 @@ struct BubblePhysicsWorld {
         }
     }
 
+    mutating func setLocked(id: String, locked: Bool) {
+        guard let idx = bodies.firstIndex(where: { $0.id == id }) else { return }
+        guard bodies[idx].isLocked != locked else { return }
+        bodies[idx].isLocked = locked
+        if locked {
+            bodies[idx].velocity = .zero
+            bodies[idx].restingFrames = 0
+        } else {
+            bodies[idx].restingFrames = 0
+            wakeAll()
+        }
+    }
+
     var totalKineticEnergy: CGFloat {
         bodies.reduce(0) { acc, b in
             acc + 0.5 * b.mass * b.speed * b.speed
@@ -580,7 +624,8 @@ struct BubblePhysicsWorld {
             let neighborSettled = !settings.physicsEnabled || !settings.edgeCohesionEnabled
                 || !$0.neighborContacts.contains { $0.gap > 0.35 && $0.strength > 0.02 && $0.strength < 0.98 }
             return $0.speed <= BubblePhysicsTuning.sleepSpeed
-                && $0.impactSquish < 0.01
+                && abs($0.impactSquish) < 0.008
+                && abs($0.impactSquishVelocity) < 0.08
                 && $0.bounceCooldown <= 0
                 && $0.bubbleCollisionCooldown <= 0
                 && neighborSettled
@@ -592,7 +637,7 @@ struct BubblePhysicsWorld {
             let effectiveGravity = hypot(gravity.dx, gravity.dy)
             if effectiveGravity > 0.015 {
                 return bodies.allSatisfy {
-                    $0.adheredEdge != nil || $0.restingFrames >= BubblePhysicsTuning.gravitySleepFrames
+                    $0.isLocked || $0.adheredEdge != nil || $0.restingFrames >= BubblePhysicsTuning.gravitySleepFrames
                 }
             }
         }
@@ -700,54 +745,121 @@ struct BubblePhysicsWorld {
                     bodies[idx].position = target
                     bodies[idx].lastDragPosition = target
                     simulation.setTransformAndVelocity(id: bodies[idx].id, position: target, velocity: .zero)
+                } else if bodies[idx].isLocked {
+                    bodies[idx].position = idx < startPositions.count ? startPositions[idx] : bodies[idx].position
+                    bodies[idx].velocity = .zero
+                    simulation.setTransformAndVelocity(id: bodies[idx].id, position: bodies[idx].position, velocity: .zero)
                 } else if let updated = simulation.state(for: bodies[idx].id) {
                     bodies[idx].position = updated.position
                     bodies[idx].velocity = updated.velocity
                 }
             }
 
-            // Apply hit reactions: fast border rebound cooldown & snappy impact wobble
+            // Apply hit reactions: fast border rebound cooldown & basketball-bounce elastic compression
             let idToIndex = Dictionary(uniqueKeysWithValues: bodies.enumerated().map { ($0.element.id, $0.offset) })
             for hit in hits {
                 if hit.isWallHit {
-                    if let hitID = hit.idA ?? hit.idB, let idx = idToIndex[hitID], !bodies[idx].isDragging {
+                    if let hitID = hit.idA ?? hit.idB, let idx = idToIndex[hitID], !bodies[idx].isDragging, !bodies[idx].isLocked {
                         bodies[idx].adheredEdge = nil
                         bodies[idx].squish = 0
                         bodies[idx].bounceCooldown = BubblePhysicsTuning.bounceCooldownDuration
-                        if hit.approachSpeedPoints > 65.0 {
-                            let wobble = min(0.45, hit.approachSpeedPoints / 1000.0)
-                            if wobble > bodies[idx].impactSquish {
-                                bodies[idx].impactSquish = wobble
-                                bodies[idx].impactAngle = atan2(hit.normal.dy, hit.normal.dx)
+                        let wallOutward = Self.closestWallOutwardNormal(
+                            for: bodies[idx].position,
+                            radius: bodies[idx].radius,
+                            bounds: bounds
+                        )
+                        triggerImpactCompression(
+                            at: idx,
+                            approachSpeed: hit.approachSpeedPoints,
+                            outwardNormal: wallOutward,
+                            scale: 1.0
+                        )
+                    }
+                } else {
+                    let pairDir: CGVector
+                    if let aID = hit.idA, let bID = hit.idB,
+                       let idxA = idToIndex[aID], let idxB = idToIndex[bID] {
+                        let dx = bodies[idxB].position.x - bodies[idxA].position.x
+                        let dy = bodies[idxB].position.y - bodies[idxA].position.y
+                        let dist = hypot(dx, dy)
+                        pairDir = dist > 1e-4 ? CGVector(dx: dx / dist, dy: dy / dist) : hit.normal
+                    } else {
+                        pairDir = hit.normal
+                    }
+                    let shouldCoalesce = settings.edgeCohesionEnabled
+                        && hit.approachSpeedPoints < BubblePhysicsTuning.bubbleBounceSpeedThreshold
+                    if shouldCoalesce {
+                        // Sub-threshold impact: absorb Box2D's elastic normal rebound inelastically
+                        // while conserving momentum so soft-to-moderate impacts stick together.
+                        if let aID = hit.idA, let bID = hit.idB,
+                           let idxA = idToIndex[aID], let idxB = idToIndex[bID] {
+                            let n = pairDir
+                            let vA = bodies[idxA].isDragging
+                                ? (dragSweepVelocities[idxA] ?? bodies[idxA].pointerVelocity)
+                                : bodies[idxA].velocity
+                            let vB = bodies[idxB].isDragging
+                                ? (dragSweepVelocities[idxB] ?? bodies[idxB].pointerVelocity)
+                                : bodies[idxB].velocity
+                            let relVn = (vB.dx - vA.dx) * n.dx + (vB.dy - vA.dy) * n.dy
+                            if relVn > 0 {
+                                let invA = bodies[idxA].inverseMass
+                                let invB = bodies[idxB].inverseMass
+                                let invSum = invA + invB
+                                if invSum > 0 {
+                                    if !bodies[idxA].isDragging && !bodies[idxA].isLocked {
+                                        bodies[idxA].velocity.dx += n.dx * relVn * (invA / invSum)
+                                        bodies[idxA].velocity.dy += n.dy * relVn * (invA / invSum)
+                                    }
+                                    if !bodies[idxB].isDragging && !bodies[idxB].isLocked {
+                                        bodies[idxB].velocity.dx -= n.dx * relVn * (invB / invSum)
+                                        bodies[idxB].velocity.dy -= n.dy * relVn * (invB / invSum)
+                                    }
+                                }
+                            }
+                            triggerImpactCompression(
+                                at: idxA,
+                                approachSpeed: hit.approachSpeedPoints,
+                                outwardNormal: pairDir,
+                                scale: 0.65
+                            )
+                            triggerImpactCompression(
+                                at: idxB,
+                                approachSpeed: hit.approachSpeedPoints,
+                                outwardNormal: CGVector(dx: -pairDir.dx, dy: -pairDir.dy),
+                                scale: 0.65
+                            )
+                        }
+                    } else {
+                        let triggersCooldown = settings.edgeCohesionEnabled
+                            ? (hit.approachSpeedPoints >= BubblePhysicsTuning.bubbleBounceSpeedThreshold)
+                            : (hit.approachSpeedPoints > 90.0)
+                        if let aID = hit.idA, let idxA = idToIndex[aID] {
+                            triggerImpactCompression(
+                                at: idxA,
+                                approachSpeed: hit.approachSpeedPoints,
+                                outwardNormal: pairDir,
+                                scale: 1.0
+                            )
+                            if triggersCooldown && !bodies[idxA].isDragging && !bodies[idxA].isLocked {
+                                bodies[idxA].bubbleCollisionCooldown = max(
+                                    bodies[idxA].bubbleCollisionCooldown,
+                                    BubblePhysicsTuning.bubbleBounceCooldown
+                                )
                             }
                         }
-                    }
-                } else if hit.approachSpeedPoints > 70.0 {
-                    let wobble = min(0.50, hit.approachSpeedPoints / 950.0)
-                    let angle = atan2(hit.normal.dy, hit.normal.dx)
-                    let triggersCooldown = hit.approachSpeedPoints > 90.0
-                    if let aID = hit.idA, let idxA = idToIndex[aID] {
-                        if wobble > bodies[idxA].impactSquish {
-                            bodies[idxA].impactSquish = wobble
-                            bodies[idxA].impactAngle = angle
-                        }
-                        if triggersCooldown && !bodies[idxA].isDragging {
-                            bodies[idxA].bubbleCollisionCooldown = max(
-                                bodies[idxA].bubbleCollisionCooldown,
-                                BubblePhysicsTuning.bubbleBounceCooldown
+                        if let bID = hit.idB, let idxB = idToIndex[bID] {
+                            triggerImpactCompression(
+                                at: idxB,
+                                approachSpeed: hit.approachSpeedPoints,
+                                outwardNormal: CGVector(dx: -pairDir.dx, dy: -pairDir.dy),
+                                scale: 1.0
                             )
-                        }
-                    }
-                    if let bID = hit.idB, let idxB = idToIndex[bID] {
-                        if wobble > bodies[idxB].impactSquish {
-                            bodies[idxB].impactSquish = wobble
-                            bodies[idxB].impactAngle = angle
-                        }
-                        if triggersCooldown && !bodies[idxB].isDragging {
-                            bodies[idxB].bubbleCollisionCooldown = max(
-                                bodies[idxB].bubbleCollisionCooldown,
-                                BubblePhysicsTuning.bubbleBounceCooldown
-                            )
+                            if triggersCooldown && !bodies[idxB].isDragging && !bodies[idxB].isLocked {
+                                bodies[idxB].bubbleCollisionCooldown = max(
+                                    bodies[idxB].bubbleCollisionCooldown,
+                                    BubblePhysicsTuning.bubbleBounceCooldown
+                                )
+                            }
                         }
                     }
                 }
@@ -801,11 +913,11 @@ struct BubblePhysicsWorld {
                     let seed = (bodies[i].id + ":" + bodies[j].id).unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
                     let angle = CGFloat(abs(seed) % 360) * .pi / 180.0
                     let nudge: CGFloat = 0.35
-                    if !bodies[i].isDragging {
+                    if !bodies[i].isDragging && !bodies[i].isLocked {
                         bodies[i].position.x -= cos(angle) * nudge
                         bodies[i].position.y -= sin(angle) * nudge
                     }
-                    if !bodies[j].isDragging {
+                    if !bodies[j].isDragging && !bodies[j].isLocked {
                         bodies[j].position.x += cos(angle) * nudge
                         bodies[j].position.y += sin(angle) * nudge
                     }
@@ -934,8 +1046,13 @@ struct BubblePhysicsWorld {
                         body.squish = 0
                         if prevSquish > 0.12 {
                             let inward = currentEdge.inwardNormal
-                            body.impactSquish = max(body.impactSquish, min(0.28, prevSquish * 0.24))
-                            body.impactAngle = atan2(inward.dy, inward.dx)
+                            let recoil = min(0.28, prevSquish * 0.24)
+                            if recoil > body.impactSquish {
+                                body.impactSquish = recoil
+                                body.impactSquishVelocity = max(body.impactSquishVelocity, recoil * 6.0)
+                                body.impactNormal = inward
+                                body.impactAngle = atan2(inward.dy, inward.dx)
+                            }
                         }
                     } else {
                         let t = min(max(1.0 - max(0, currentGap) / breakaway, 0), 1)
@@ -973,6 +1090,13 @@ struct BubblePhysicsWorld {
                     }
                 }
                 body.edgeSquishes = nextEdgeSquishes
+                bodies[idx] = body
+                continue
+            }
+
+            // Locked (non-dragging) bubble: keep position & velocity frozen while preserving meniscus state
+            if body.isLocked {
+                body.velocity = .zero
                 bodies[idx] = body
                 continue
             }
@@ -1218,10 +1342,14 @@ struct BubblePhysicsWorld {
                     let axis = atan2(normal.dy, normal.dx)
                     if recoil > a.impactSquish {
                         a.impactSquish = recoil
+                        a.impactSquishVelocity = max(a.impactSquishVelocity, recoil * 6.0)
+                        a.impactNormal = normal
                         a.impactAngle = axis
                     }
                     if recoil > b.impactSquish {
                         b.impactSquish = recoil
+                        b.impactSquishVelocity = max(b.impactSquishVelocity, recoil * 6.0)
+                        b.impactNormal = CGVector(dx: -normal.dx, dy: -normal.dy)
                         b.impactAngle = axis
                     }
                     bodies[i] = a
@@ -1236,7 +1364,7 @@ struct BubblePhysicsWorld {
                 if prevStrength <= 0.01 {
                     if gap > band { continue }
                     if abs(relVn) > captureSpeed && !(gap <= 2.5 && relVn < 25.0) { continue }
-                } else if relVn > BubblePhysicsTuning.breakawaySpeed {
+                } else if relVn > BubblePhysicsTuning.bubbleCohesionBreakawaySpeed {
                     applySnapRecoilIfNeeded()
                     continue
                 }
@@ -1247,7 +1375,7 @@ struct BubblePhysicsWorld {
                     let invB = b.inverseMass
                     let invSum = invA + invB
 
-                    if !a.isDragging && !b.isDragging && invSum > 0 {
+                    if !a.isDragging && !a.isLocked && !b.isDragging && !b.isLocked && invSum > 0 {
                         let clampedGap = max(0, min(gap, breakaway))
                         let activeBand = prevStrength > 0.01 ? breakaway : band
                         let u = min(max(1.0 - clampedGap / activeBand, 0), 1)
@@ -1283,10 +1411,10 @@ struct BubblePhysicsWorld {
                         let stretchFrac = min(max(gap / breakaway, 0), 1)
                         let tugBell = sin(.pi * stretchFrac)
                         let tugAccel = 180.0 * prevStrength * tugBell
-                        if a.isDragging {
+                        if a.isDragging && !b.isLocked {
                             b.velocity.dx -= normal.dx * tugAccel * dt
                             b.velocity.dy -= normal.dy * tugAccel * dt
-                        } else {
+                        } else if b.isDragging && !a.isLocked {
                             a.velocity.dx += normal.dx * tugAccel * dt
                             a.velocity.dy += normal.dy * tugAccel * dt
                         }
@@ -1339,7 +1467,45 @@ struct BubblePhysicsWorld {
         }
     }
 
-    // MARK: Sanitization & Sleep Bookkeeping
+    // MARK: Impact Compression & Sleep Bookkeeping
+
+    private mutating func triggerImpactCompression(
+        at index: Int,
+        approachSpeed: CGFloat,
+        outwardNormal: CGVector,
+        scale: CGFloat = 1.0
+    ) {
+        guard index < bodies.count, !bodies[index].isLocked else { return }
+        guard approachSpeed >= BubblePhysicsTuning.impactMinApproachSpeed else { return }
+        let normMag = hypot(outwardNormal.dx, outwardNormal.dy)
+        guard normMag > 1e-4 else { return }
+        let n = CGVector(dx: outwardNormal.dx / normMag, dy: outwardNormal.dy / normMag)
+
+        let amp = min(1.0, pow(approachSpeed / BubblePhysicsTuning.impactReferenceSpeed, 0.72)) * scale
+        let initSquish = 0.48 * amp
+        let initVel = 16.5 * amp
+
+        if initSquish >= bodies[index].impactSquish * 0.85 || abs(bodies[index].impactSquish) < 0.05 {
+            bodies[index].impactSquish = max(bodies[index].impactSquish, initSquish)
+            bodies[index].impactSquishVelocity = max(bodies[index].impactSquishVelocity, initVel)
+            bodies[index].impactNormal = n
+            bodies[index].impactAngle = atan2(n.dy, n.dx)
+        }
+    }
+
+    private static func closestWallOutwardNormal(
+        for position: CGPoint,
+        radius: CGFloat,
+        bounds: CGRect
+    ) -> CGVector {
+        let candidates: [(CGFloat, CGVector)] = [
+            (abs((position.x - radius) - bounds.minX), CGVector(dx: -1, dy: 0)),
+            (abs(bounds.maxX - (position.x + radius)), CGVector(dx: 1, dy: 0)),
+            (abs((position.y - radius) - bounds.minY), CGVector(dx: 0, dy: -1)),
+            (abs(bounds.maxY - (position.y + radius)), CGVector(dx: 0, dy: 1))
+        ]
+        return candidates.min(by: { $0.0 < $1.0 })?.1 ?? CGVector(dx: 1, dy: 0)
+    }
 
     private mutating func sanitizeAndTrackRest(
         previousPositions: [CGPoint],
@@ -1361,10 +1527,33 @@ struct BubblePhysicsWorld {
                 bodies[idx].velocity = .zero
             }
 
-            // Fast springy relaxation back to perfect circle (~120 ms)
-            bodies[idx].impactSquish *= exp(-BubblePhysicsTuning.impactWobbleDecayRate * dt)
-            if bodies[idx].impactSquish < 0.005 {
-                bodies[idx].impactSquish = 0
+            // Basketball-bounce damped harmonic oscillator (2-substep semi-implicit Euler)
+            if abs(bodies[idx].impactSquish) > 1e-5 || abs(bodies[idx].impactSquishVelocity) > 1e-5 {
+                let omega = BubblePhysicsTuning.impactSpringOmega
+                let zeta = BubblePhysicsTuning.impactSpringDamping
+                let subDt = dt * 0.5
+                var x = bodies[idx].impactSquish
+                var v = bodies[idx].impactSquishVelocity
+                for _ in 0..<2 {
+                    let accel = -(omega * omega) * x - (2.0 * zeta * omega) * v
+                    v += accel * subDt
+                    x += v * subDt
+                }
+                if abs(x) < 0.006 && abs(v) < 0.08 {
+                    x = 0
+                    v = 0
+                    bodies[idx].impactNormal = .zero
+                } else {
+                    x = min(max(x, -0.45), 1.0)
+                }
+                bodies[idx].impactSquish = x
+                bodies[idx].impactSquishVelocity = v
+            }
+
+            if bodies[idx].isLocked && !bodies[idx].isDragging {
+                bodies[idx].velocity = .zero
+                bodies[idx].restingFrames = 0
+                continue
             }
 
             guard !bodies[idx].isDragging else { continue }

@@ -32,8 +32,12 @@ struct BubbleRenderState: Equatable {
     var squish: CGFloat = 0
     var impactSquish: CGFloat = 0
     var impactAngle: CGFloat = 0
+    var impactNormal: CGVector = .zero
     var isDragging: Bool = false
     var isHovered: Bool = false
+    var isSelected: Bool = false
+    var isPendingPop: Bool = false
+    var displayFields: BubbleDisplayFields = .default
 }
 
 /// Content-only state observed by SwiftUI inside `NSHostingView` so continuous 120 Hz
@@ -45,6 +49,9 @@ struct BubbleContentState: Equatable {
     var diameter: CGFloat
     var isDragging: Bool
     var isHovered: Bool
+    var isSelected: Bool
+    var isPendingPop: Bool
+    var displayFields: BubbleDisplayFields
 
     init(from render: BubbleRenderState) {
         self.entry = render.entry
@@ -53,6 +60,9 @@ struct BubbleContentState: Equatable {
         self.diameter = render.diameter
         self.isDragging = render.isDragging
         self.isHovered = render.isHovered
+        self.isSelected = render.isSelected
+        self.isPendingPop = render.isPendingPop
+        self.displayFields = render.displayFields
     }
 }
 
@@ -78,6 +88,7 @@ struct BubbleOpticalLayers: View {
     let squish: CGFloat
     let isHovered: Bool
     let isDragging: Bool
+    var isSelected: Bool = false
     let reduceTransparency: Bool
 
     @Environment(\.displayScale) private var displayScale
@@ -91,7 +102,7 @@ struct BubbleOpticalLayers: View {
             displayScale: displayScale,
             colorHex: colorHex,
             opacity: opacity,
-            isHighlighted: isHovered || isDragging,
+            isHighlighted: isHovered || isDragging || isSelected,
             reduceTransparency: reduceTransparency
         )
     }
@@ -105,6 +116,9 @@ struct BubbleOpticalLayers: View {
                     .frame(width: diameter, height: diameter)
             }
             precisionBevelRim
+            if isSelected {
+                selectionHaloRing
+            }
             if let edge = adheredEdge, squish > 0.10 {
                 meniscusContactGlow(for: edge, intensity: squish)
             }
@@ -113,10 +127,21 @@ struct BubbleOpticalLayers: View {
         .allowsHitTesting(false)
     }
 
+    private var selectionHaloRing: some View {
+        let haloTint = isClearGlass ? Color(red: 0.72, green: 0.88, blue: 1.0) : tint
+        return ZStack {
+            Circle()
+                .strokeBorder(haloTint.opacity(0.45), lineWidth: 3.0)
+                .blur(radius: 2.0)
+            Circle()
+                .strokeBorder(.white.opacity(0.85), lineWidth: 1.5)
+        }
+    }
+
     /// Razor-sharp Retina vector outer refractive hairline + asymmetric specular rim
     /// synchronized with the 10:30 upper-left key pole (0.647) and 4:45 caustic pole (0.144).
     private var precisionBevelRim: some View {
-        let boost = (isHovered || isDragging) ? 0.14 : 0.0
+        let boost = (isHovered || isDragging || isSelected) ? 0.14 : 0.0
         let rimTint = isClearGlass ? Color(red: 0.86, green: 0.94, blue: 1.0) : tint
         return ZStack {
             Circle()
@@ -142,7 +167,7 @@ struct BubbleOpticalLayers: View {
                         ],
                         center: .center
                     ),
-                    lineWidth: (isHovered || isDragging) ? 1.0 : 0.75
+                    lineWidth: (isHovered || isDragging || isSelected) ? 1.0 : 0.75
                 )
         }
     }
@@ -170,11 +195,13 @@ struct BubbleOpticalLayers: View {
 struct BubbleTypographyStack: View {
     let entry: Entry
     let diameter: CGFloat
+    var displayFields: BubbleDisplayFields = .default
 
     private var isHighPriority: Bool { entry.effectivePriority == .high }
+    private var showPriorityDot: Bool { displayFields.showPriority && isHighPriority && !entry.done }
 
     private var eyebrowText: String? {
-        guard diameter >= 80 else { return nil }
+        guard displayFields.showSubject, diameter >= 80 else { return nil }
         let trimmedSubject = entry.subject.trimmingCharacters(in: .whitespacesAndNewlines)
         if !trimmedSubject.isEmpty {
             return trimmedSubject
@@ -182,6 +209,13 @@ struct BubbleTypographyStack: View {
         if entry.kind == .exam { return "Exam" }
         let type = entry.typeName.trimmingCharacters(in: .whitespacesAndNewlines)
         return type.isEmpty ? nil : type
+    }
+
+    private var tagsText: String? {
+        guard displayFields.showTags, diameter >= 74 else { return nil }
+        let tags = entry.activeTags
+        guard let first = tags.first else { return nil }
+        return tags.count > 1 ? "\(first) +\(tags.count - 1)" : first
     }
 
     private var daysUntilDue: Int? {
@@ -223,11 +257,20 @@ struct BubbleTypographyStack: View {
         }
     }
 
+    private var visibleBadge: DueBadge? {
+        guard displayFields.showDueDate, diameter >= 74 else { return nil }
+        return dueBadge
+    }
+
+    private var isTitleOnly: Bool {
+        !showPriorityDot && eyebrowText == nil && visibleBadge == nil && tagsText == nil
+    }
+
     var body: some View {
         VStack(spacing: max(2.5, diameter * 0.034)) {
-            if eyebrowText != nil || isHighPriority {
+            if eyebrowText != nil || showPriorityDot {
                 HStack(spacing: 4) {
-                    if isHighPriority {
+                    if showPriorityDot {
                         Circle()
                             .fill(Color(red: 1.0, green: 0.23, blue: 0.19))
                             .frame(width: max(5.5, diameter * 0.058), height: max(5.5, diameter * 0.058))
@@ -247,15 +290,19 @@ struct BubbleTypographyStack: View {
             }
 
             Text(entry.title.isEmpty ? "Untitled" : entry.title)
-                .font(.system(size: max(10.5, diameter * 0.128), weight: .semibold, design: .default))
+                .font(.system(
+                    size: isTitleOnly ? max(11.0, diameter * 0.136) : max(10.5, diameter * 0.128),
+                    weight: .semibold,
+                    design: .default
+                ))
                 .multilineTextAlignment(.center)
-                .lineLimit(diameter < 96 ? 2 : 3)
+                .lineLimit(isTitleOnly ? (diameter < 92 ? 2 : 3) : (diameter < 96 ? 2 : 3))
                 .minimumScaleFactor(0.74)
                 .foregroundStyle(.white)
                 .shadow(color: .black.opacity(0.52), radius: 1.1, x: 0, y: 0.6)
                 .shadow(color: .black.opacity(0.24), radius: 4.2, x: 0, y: 1.4)
 
-            if let badge = dueBadge, diameter >= 74 {
+            if let badge = visibleBadge {
                 Text(badge.text)
                     .font(.system(size: max(8.0, diameter * 0.088), weight: .medium, design: .default))
                     .foregroundStyle(.white)
@@ -279,8 +326,23 @@ struct BubbleTypographyStack: View {
                     .shadow(color: .black.opacity(0.26), radius: 1.6, x: 0, y: 0.6)
                     .lineLimit(1)
             }
+
+            if let tagsText {
+                Text(tagsText)
+                    .font(.system(size: max(7.5, diameter * 0.080), weight: .medium, design: .default))
+                    .foregroundStyle(.white.opacity(0.92))
+                    .padding(.horizontal, max(5.5, diameter * 0.058))
+                    .padding(.vertical, max(1.5, diameter * 0.015))
+                    .background(Color.black.opacity(0.24), in: Capsule())
+                    .overlay(
+                        Capsule()
+                            .strokeBorder(.white.opacity(0.28), lineWidth: 0.55)
+                    )
+                    .shadow(color: .black.opacity(0.22), radius: 1.2, x: 0, y: 0.5)
+                    .lineLimit(1)
+            }
         }
-        .padding(.horizontal, diameter * 0.14)
+        .padding(.horizontal, diameter * (isTitleOnly ? 0.13 : 0.14))
         .padding(.vertical, diameter * 0.12)
         .frame(width: diameter, height: diameter)
     }
@@ -297,10 +359,62 @@ struct BubbleTypographyStack: View {
 
     var accessibilitySummary: String {
         var items: [String] = ["\(entry.kind.title): \(entry.title)"]
+        if entry.isPendingBubblePop {
+            items.append("Completed, ready to pierce with wooden stick")
+        }
         if !entry.subject.isEmpty { items.append(entry.subject) }
         if let badge = dueBadge { items.append(badge.text) }
-        if isHighPriority { items.append("High priority") }
+        if isHighPriority && !entry.done { items.append("High priority") }
         return items.joined(separator: ", ")
+    }
+}
+
+// MARK: - Completed Bubble Red Stab Indicator Dot
+
+/// Vivid crimson indicator dot placed on completed pinned bubbles to show they can be pierced
+/// by the wooden stick.
+struct CompletedStabDotView: View {
+    let diameter: CGFloat
+
+    private var dotSize: CGFloat {
+        max(12.0, diameter * 0.145)
+    }
+
+    var body: some View {
+        ZStack {
+            Circle()
+                .fill(Color(red: 1.0, green: 0.23, blue: 0.19).opacity(0.42))
+                .frame(width: dotSize * 1.48, height: dotSize * 1.48)
+                .blur(radius: 2.6)
+
+            Circle()
+                .fill(
+                    RadialGradient(
+                        colors: [
+                            Color(red: 1.0, green: 0.44, blue: 0.38),
+                            Color(red: 0.96, green: 0.16, blue: 0.13),
+                            Color(red: 0.72, green: 0.06, blue: 0.06)
+                        ],
+                        center: UnitPoint(x: 0.36, y: 0.32),
+                        startRadius: 0.5,
+                        endRadius: dotSize * 0.62
+                    )
+                )
+                .frame(width: dotSize, height: dotSize)
+                .overlay(
+                    Circle()
+                        .strokeBorder(Color.white.opacity(0.92), lineWidth: 1.5)
+                )
+                .overlay(
+                    Circle()
+                        .fill(Color.white.opacity(0.86))
+                        .frame(width: dotSize * 0.24, height: dotSize * 0.24)
+                        .offset(x: -dotSize * 0.18, y: -dotSize * 0.18)
+                )
+                .shadow(color: .black.opacity(0.32), radius: 2.2, y: 1.0)
+        }
+        .accessibilityHidden(true)
+        .allowsHitTesting(false)
     }
 }
 
@@ -312,7 +426,11 @@ struct BubbleGlassContentView: View {
 
     var body: some View {
         let content = viewModel.content
-        let typography = BubbleTypographyStack(entry: content.entry, diameter: content.diameter)
+        let typography = BubbleTypographyStack(
+            entry: content.entry,
+            diameter: content.diameter,
+            displayFields: content.displayFields
+        )
         ZStack {
             BubbleOpticalLayers(
                 diameter: content.diameter,
@@ -322,14 +440,21 @@ struct BubbleGlassContentView: View {
                 squish: 0,
                 isHovered: content.isHovered,
                 isDragging: content.isDragging,
+                isSelected: content.isSelected,
                 reduceTransparency: reduceTransparency
             )
             typography
+            if content.isPendingPop {
+                CompletedStabDotView(diameter: content.diameter)
+                    .offset(x: content.diameter * 0.27, y: -content.diameter * 0.27)
+            }
         }
         .frame(width: content.diameter, height: content.diameter)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(typography.accessibilitySummary)
-        .accessibilityHint("Drag to move across desktop. Double-click to open in Memo. Right-click for actions.")
+        .accessibilityHint(content.isPendingPop
+            ? "Completed bubble with a red dot. Launch the wooden stick to pierce and pop it, or right-click to dismiss."
+            : "Click to lock and view details. Drag to move across desktop. Double-click to open in Memo. Right-click for actions.")
         .accessibilityAddTraits(.isButton)
     }
 }
@@ -353,7 +478,11 @@ struct BubbleFaceView: View {
     }
 
     var body: some View {
-        let typography = BubbleTypographyStack(entry: state.entry, diameter: diameter)
+        let typography = BubbleTypographyStack(
+            entry: state.entry,
+            diameter: diameter,
+            displayFields: state.displayFields
+        )
         ZStack {
             BubbleOpticalLayers(
                 diameter: diameter,
@@ -363,9 +492,14 @@ struct BubbleFaceView: View {
                 squish: reduceMotion ? 0 : state.squish,
                 isHovered: state.isHovered,
                 isDragging: state.isDragging,
+                isSelected: state.isSelected,
                 reduceTransparency: reduceTransparency
             )
             typography
+            if state.isPendingPop {
+                CompletedStabDotView(diameter: diameter)
+                    .offset(x: diameter * 0.27, y: -diameter * 0.27)
+            }
         }
         .frame(width: diameter, height: diameter)
         .shadow(
@@ -613,8 +747,8 @@ final class BubbleItemView: NSView {
         clipMaskLayer.fillColor = NSColor.white.cgColor
 
         contourDarkRimLayer.fillColor = nil
-        contourDarkRimLayer.strokeColor = NSColor(srgbRed: 0.04, green: 0.07, blue: 0.14, alpha: 0.14).cgColor
-        contourDarkRimLayer.lineWidth = 1.5
+        contourDarkRimLayer.strokeColor = NSColor(srgbRed: 0.04, green: 0.07, blue: 0.14, alpha: 0.10).cgColor
+        contourDarkRimLayer.lineWidth = 0.85
         contourDarkRimLayer.lineJoin = .round
         contourDarkRimLayer.lineCap = .round
         contourDarkRimLayer.isHidden = true
@@ -623,8 +757,8 @@ final class BubbleItemView: NSView {
         stageView.layer?.addSublayer(contourDarkRimLayer)
 
         contourRimLayer.fillColor = nil
-        contourRimLayer.strokeColor = NSColor.white.withAlphaComponent(0.64).cgColor
-        contourRimLayer.lineWidth = 1.0
+        contourRimLayer.strokeColor = NSColor.white.withAlphaComponent(0.28).cgColor
+        contourRimLayer.lineWidth = 0.70
         contourRimLayer.lineJoin = .round
         contourRimLayer.lineCap = .round
         contourRimLayer.isHidden = true
@@ -800,6 +934,7 @@ final class BubbleItemView: NSView {
         squish: CGFloat,
         impactSquish: CGFloat,
         impactAngle: CGFloat,
+        impactNormal: CGVector = .zero,
         isDragging: Bool,
         isHovered: Bool,
         meniscusStretch: CGVector = .zero,
@@ -849,9 +984,9 @@ final class BubbleItemView: NSView {
         updateDynamicSpecularLayer(isDragging: isDragging, isHovered: isHovered, shift: lastLightShift)
         updateEdgeContactGlowLayer(adheredEdge: adheredEdge, squish: squish)
 
-        let imp = min(max(impactSquish, 0), 1)
+        let imp = min(max(impactSquish, -0.45), 1.0)
         if abs(lastAppliedScale - 1.0) < 0.0005
-            && imp <= 0.005
+            && abs(imp) <= 0.005
             && stretchMag <= 0.001
             && !isDragging
             && !isHovered {
@@ -884,10 +1019,22 @@ final class BubbleItemView: NSView {
             transform = CATransform3DTranslate(transform, -centerAnchor.x, -centerAnchor.y, 0)
         }
 
-        // Brisk, springy collision/border impact wobble around sphere center
-        if imp > 0.005 {
-            let impCompress = 1.0 - 0.095 * imp
-            let impBulge = 1.0 + 0.075 * imp
+        // Basketball-bounce area-conserving compression & contact-side anchoring
+        if abs(imp) > 0.005 {
+            let impCompress = max(0.84, min(1.08, 1.0 - 0.145 * imp))
+            let impBulge = pow(impCompress, -0.78)
+            if imp > 0 {
+                let nMag = hypot(impactNormal.dx, impactNormal.dy)
+                if nMag > 0.01 {
+                    let shiftMag = circleDiameter * 0.5 * (1.0 - impCompress) * 0.55
+                    transform = CATransform3DTranslate(
+                        transform,
+                        (impactNormal.dx / nMag) * shiftMag,
+                        (impactNormal.dy / nMag) * shiftMag,
+                        0
+                    )
+                }
+            }
             transform = CATransform3DTranslate(transform, centerAnchor.x, centerAnchor.y, 0)
             transform = CATransform3DRotate(transform, impactAngle, 0, 0, 1)
             transform = CATransform3DScale(transform, impCompress, impBulge, 1.0)
@@ -920,7 +1067,7 @@ final class BubbleItemView: NSView {
     }
 
     private func updateEdgeContactGlowLayer(adheredEdge: BubbleEdge?, squish: CGFloat) {
-        guard let edge = adheredEdge, squish > 0.08 else {
+        guard lastClipPlanes.isEmpty, let edge = adheredEdge, squish > 0.08 else {
             if !edgeContactGlowLayer.isHidden {
                 edgeContactGlowLayer.isHidden = true
                 edgeContactGlowLayer.opacity = 0

@@ -229,6 +229,11 @@ struct Entry: Codable, Identifiable, Equatable {
     var pinnedToDesktop: Bool?
     /// 1.9: per-bubble colour override, `#RRGGBB`. `nil` uses the global colour.
     var bubbleColorHex: String?
+    /// Set when a pinned task is completed in Bubbles mode with Wooden Stick enabled,
+    /// keeping its bubble on the desktop with a red dot until pierced.
+    var pendingBubblePop: Bool?
+    /// Optional Star Mode celestial body override (`CelestialBodyType.rawValue`). `nil` = Auto.
+    var celestialType: String?
 
     init(id: String = UUID().uuidString, title: String = "", kind: EntryKind = .task,
          subject: String = "", date: String = "", time: String = "", minutes: Int = 0,
@@ -236,7 +241,8 @@ struct Entry: Codable, Identifiable, Equatable {
          sample: Bool = false, tags: [String]? = nil, customType: String? = nil,
          reminder: Reminder? = nil, examID: String? = nil, parentID: String? = nil,
          actualMinutes: Int = 0, repeatRule: RepeatRule? = nil,
-         pinnedToDesktop: Bool? = nil, bubbleColorHex: String? = nil) {
+         pinnedToDesktop: Bool? = nil, bubbleColorHex: String? = nil,
+         pendingBubblePop: Bool? = nil, celestialType: String? = nil) {
         self.id = id
         self.title = title
         self.kind = kind
@@ -257,12 +263,14 @@ struct Entry: Codable, Identifiable, Equatable {
         self.repeatRule = repeatRule
         self.pinnedToDesktop = pinnedToDesktop
         self.bubbleColorHex = bubbleColorHex
+        self.pendingBubblePop = pendingBubblePop
+        self.celestialType = celestialType
     }
 
     private enum CodingKeys: String, CodingKey {
         case id, title, kind, subject, date, time, minutes, priority, notes, done, sample
         case tags, customType, reminder, examID, parentID, actualMinutes, repeatRule
-        case pinnedToDesktop, bubbleColorHex
+        case pinnedToDesktop, bubbleColorHex, pendingBubblePop, celestialType
     }
 
     init(from decoder: Decoder) throws {
@@ -287,6 +295,8 @@ struct Entry: Codable, Identifiable, Equatable {
         repeatRule = try container.decodeIfPresent(RepeatRule.self, forKey: .repeatRule)
         pinnedToDesktop = try container.decodeIfPresent(Bool.self, forKey: .pinnedToDesktop)
         bubbleColorHex = try container.decodeIfPresent(String.self, forKey: .bubbleColorHex)
+        pendingBubblePop = try container.decodeIfPresent(Bool.self, forKey: .pendingBubblePop)
+        celestialType = try container.decodeIfPresent(String.self, forKey: .celestialType)
     }
 
     var startsOn: Date? { DateText.parseDay(date) }
@@ -294,6 +304,14 @@ struct Entry: Codable, Identifiable, Equatable {
 
     /// Whether this entry should currently appear as a desktop bubble.
     var isPinnedToDesktop: Bool { pinnedToDesktop == true && !done }
+
+    /// Whether this completed pinned entry is waiting on the desktop to be pierced by the wooden stick.
+    var isPendingBubblePop: Bool { pinnedToDesktop == true && done && pendingBubblePop == true }
+
+    /// Explicit Star Mode celestial body override, or `nil` when Auto.
+    var resolvedCelestialOverride: CelestialBodyType? {
+        celestialType.flatMap(CelestialBodyType.init(rawValue:))
+    }
 
     /// Resolved `#RRGGBB` tint for a desktop bubble: per-entry override when valid,
     /// otherwise the global default tint.
@@ -459,6 +477,9 @@ final class PlannerStore: ObservableObject {
     let storageURL: URL
     let backupsURL: URL
     let notifications: PlannerNotifications?
+    /// Predicate queried when completing a pinned task to decide whether it stays
+    /// as a red-dot "ready to pierce" desktop bubble until stabbed by the wooden stick.
+    var shouldMarkCompletedPinnedForPop: () -> Bool = { true }
     private var canWrite = true
     private var undoStack: [UndoSnapshot] = []
     private var undoBannerTask: Task<Void, Never>?
@@ -671,6 +692,11 @@ final class PlannerStore: ObservableObject {
         }
         var toggled = entry
         toggled.done.toggle()
+        if toggled.done {
+            toggled.pendingBubblePop = (entry.pinnedToDesktop == true && shouldMarkCompletedPinnedForPop()) ? true : nil
+        } else {
+            toggled.pendingBubblePop = nil
+        }
         _ = save(toggled, replacing: id)
     }
 
@@ -682,10 +708,12 @@ final class PlannerStore: ObservableObject {
         var finished = entry
         finished.done = true
         finished.repeatRule = nil
+        finished.pendingBubblePop = (entry.pinnedToDesktop == true && shouldMarkCompletedPinnedForPop()) ? true : nil
         var upcoming = entry
         upcoming.id = UUID().uuidString
         upcoming.done = false
         upcoming.date = DateText.day(next)
+        upcoming.pendingBubblePop = nil
         updated[index] = finished
         updated.append(upcoming)
         _ = commit(updated, undoLabel: "Complete “\(entry.title)”")
@@ -703,8 +731,29 @@ final class PlannerStore: ObservableObject {
         guard var entry = entries.first(where: { $0.id == id }) else { return }
         let pinned = entry.pinnedToDesktop == true
         entry.pinnedToDesktop = pinned ? nil : true
+        if pinned {
+            entry.pendingBubblePop = nil
+        }
         _ = save(entry, replacing: id,
                  undoLabel: pinned ? "Unpin “\(entry.title)”" : "Pin “\(entry.title)”")
+    }
+
+    /// Clears the completed-bubble pop flag after the user pierces or dismisses it.
+    func dismissPoppedBubble(_ id: String) {
+        guard let index = entries.firstIndex(where: { $0.id == id }),
+              entries[index].pendingBubblePop == true else { return }
+        var updated = entries
+        updated[index].pendingBubblePop = nil
+        _ = commit(updated, undoLabel: nil, makeBackup: false)
+    }
+
+    /// Sets or clears the Star Mode celestial body override.
+    func setCelestialType(_ id: String, type: CelestialBodyType?) {
+        guard var entry = entries.first(where: { $0.id == id }) else { return }
+        let nextRaw = type?.rawValue
+        guard entry.celestialType != nextRaw else { return }
+        entry.celestialType = nextRaw
+        _ = save(entry, replacing: id, undoLabel: "Change celestial body of “\(entry.title)”")
     }
 
     /// Sets or clears the per-bubble colour override. Strings that are not a
@@ -730,6 +779,16 @@ final class PlannerStore: ObservableObject {
     /// The entries that should have a desktop bubble right now.
     var pinnedEntries: [Entry] {
         entries.filter { $0.isPinnedToDesktop }
+    }
+
+    /// Completed pinned entries waiting on the desktop with a red dot to be stabbed.
+    var pendingPopEntries: [Entry] {
+        entries.filter(\.isPendingBubblePop)
+    }
+
+    /// All desktop bubbles currently visible in Bubbles mode (open pinned + pending pop).
+    var desktopBubbleEntries: [Entry] {
+        entries.filter { $0.isPinnedToDesktop || $0.isPendingBubblePop }
     }
 
     func delete(_ id: String) -> Bool {
@@ -936,6 +995,7 @@ final class PlannerStore: ObservableObject {
                   (1...99).contains(repeatRule.interval) else { return false }
         }
         if !BubbleColor.isValidStored(entry.bubbleColorHex) { return false }
+        if !CelestialBodyType.isValidStored(entry.celestialType) { return false }
         if let reminder = entry.reminder {
             guard entry.kind.supportsReminders else { return false }
             if reminder.mode == .custom {

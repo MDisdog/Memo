@@ -31,6 +31,7 @@ struct BubbleSettingsView: View {
 
     private var settings: BubbleSettings { settingsStore.settings }
     private var isStickiesMode: Bool { settings.displayMode == .stickies }
+    private var isStarsMode: Bool { settings.displayMode == .stars }
 
     private var samplePreviewEntry: Entry {
         if let firstPinned = store.pinnedEntries.first {
@@ -54,7 +55,11 @@ struct BubbleSettingsView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 18) {
                     masterAndLayerCard
-                    if isStickiesMode {
+                    if isStarsMode {
+                        starSystemsCard
+                        starPhysicsAndOrbitsCard
+                        starMassHierarchyCard
+                    } else if isStickiesMode {
                         Picker("Stickies Settings Category", selection: $stickyTab) {
                             ForEach(StickySettingsTab.allCases) { tab in
                                 Text(tab.title).tag(tab)
@@ -79,6 +84,7 @@ struct BubbleSettingsView: View {
                         stickyPerNoteTipAndReset
                     } else {
                         appearanceCard
+                        bubbleContentCard
                         behaviorCard
                         BubbleTiltControlCard(settingsStore: settingsStore, tiltProvider: tiltProvider)
                     }
@@ -111,29 +117,41 @@ struct BubbleSettingsView: View {
     private var headerSection: some View {
         HStack(spacing: 18) {
             ZStack {
-                LiquidGlassStudioBackdrop(cellSize: 22)
-
-                if isStickiesMode {
-                    StickyNoteCardView(
+                if isStarsMode {
+                    CosmicPreviewBackdrop()
+                    StarFaceView(
                         entry: samplePreviewEntry,
-                        settings: settings,
-                        noteState: StickyNoteState(),
-                        isPreview: true
+                        type: CelestialMassResolver.resolvedType(for: samplePreviewEntry),
+                        diameter: 48,
+                        showTitle: false,
+                        seed: StarMetrics.deterministicSeed(for: samplePreviewEntry.id)
                     )
-                    .frame(width: 156, height: 106)
                 } else {
-                    BubbleFaceView(
-                        state: BubbleRenderState(
+                    LiquidGlassStudioBackdrop(cellSize: 22)
+
+                    if isStickiesMode {
+                        StickyNoteCardView(
                             entry: samplePreviewEntry,
-                            colorHex: samplePreviewEntry.bubbleHex(fallback: settings.defaultColorHex),
-                            opacity: settings.opacity,
-                            diameter: 76
+                            settings: settings,
+                            noteState: StickyNoteState(),
+                            isPreview: true
                         )
-                    )
+                        .frame(width: 156, height: 106)
+                    } else {
+                        BubbleFaceView(
+                            state: BubbleRenderState(
+                                entry: samplePreviewEntry,
+                                colorHex: samplePreviewEntry.bubbleHex(fallback: settings.defaultColorHex),
+                                opacity: settings.opacity,
+                                diameter: 76,
+                                displayFields: settings.bubbleDisplay
+                            )
+                        )
+                    }
                 }
             }
             .frame(width: isStickiesMode ? 176 : 96, height: isStickiesMode ? 124 : 96)
-            .environment(\.colorScheme, .light)
+            .environment(\.colorScheme, isStarsMode ? .dark : .light)
             .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
             .overlay(
                 RoundedRectangle(cornerRadius: 16, style: .continuous)
@@ -142,12 +160,14 @@ struct BubbleSettingsView: View {
             .accessibilityHidden(true)
 
             VStack(alignment: .leading, spacing: 5) {
-                Text(isStickiesMode ? "Desktop Stickies" : "Desktop Bubbles")
+                Text(isStarsMode ? "Star Mode" : (isStickiesMode ? "Desktop Stickies" : "Desktop Bubbles"))
                     .font(.title2.weight(.semibold))
                     .accessibilityAddTraits(.isHeader)
-                Text(isStickiesMode
-                     ? "Customize your global sticky note defaults below — changes preview live on the left and apply immediately on your desktop."
-                     : "Stick tasks, exams, and memos onto your desktop as translucent glass bubbles that collide, cohere to screen edges, and grow as deadlines approach.")
+                Text(isStarsMode
+                     ? "Tasks float on your desktop as real-world celestial bodies interacting through Newtonian gravity and Keplerian orbits — heavier tasks draw lighter ones into orbit."
+                     : (isStickiesMode
+                        ? "Customize your global sticky note defaults below — changes preview live on the left and apply immediately on your desktop."
+                        : "Stick tasks, exams, and memos onto your desktop as translucent glass bubbles that collide, cohere to screen edges, and grow as deadlines approach."))
                     .font(.callout)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -166,7 +186,7 @@ struct BubbleSettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Desktop Style")
                         .font(.headline)
-                    Text("Choose floating glass bubbles or customizable desktop sticky notes.")
+                    Text("Choose floating glass bubbles, customizable sticky notes, or Star Mode celestial orbits.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -187,7 +207,7 @@ struct BubbleSettingsView: View {
             HStack(alignment: .center, spacing: 12) {
                 Toggle(isOn: binding(\.bubblesEnabled)) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text(isStickiesMode ? "Show Desktop Stickies" : "Show Desktop Bubbles")
+                        Text(isStarsMode ? "Show Star Mode" : (isStickiesMode ? "Show Desktop Stickies" : "Show Desktop Bubbles"))
                             .font(.callout.weight(.medium))
                         Text(pinnedStatusText)
                             .font(.caption)
@@ -200,13 +220,15 @@ struct BubbleSettingsView: View {
                     Button {
                         NotificationCenter.default.post(name: BubbleAppNotification.arrangeBubbles, object: nil)
                     } label: {
-                        Label("Tidy", systemImage: "sparkles.rectangle.stack")
+                        Label(isStarsMode ? "Re-orbit" : "Tidy", systemImage: isStarsMode ? "arrow.triangle.2.circlepath" : "sparkles.rectangle.stack")
                             .font(.caption.weight(.medium))
                     }
                     .controlSize(.small)
-                    .help(isStickiesMode
-                          ? "Arrange active desktop stickies in neat columns"
-                          : "Arrange active desktop bubbles neatly in the top-right corner")
+                    .help(isStarsMode
+                          ? "Re-establish stable Keplerian orbits"
+                          : (isStickiesMode
+                             ? "Arrange active desktop stickies in neat columns"
+                             : "Arrange active desktop bubbles neatly in the top-right corner"))
                 }
             }
 
@@ -216,9 +238,11 @@ struct BubbleSettingsView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Float Above Open Windows")
                         .font(.callout.weight(.medium))
-                    Text(isStickiesMode
-                         ? "When off, sticky notes sit on your desktop wallpaper behind app windows."
-                         : "When off, bubbles sit directly on your desktop wallpaper behind app windows.")
+                    Text(isStarsMode
+                         ? "When off, celestial bodies float directly on your desktop wallpaper behind app windows."
+                         : (isStickiesMode
+                            ? "When off, sticky notes sit on your desktop wallpaper behind app windows."
+                            : "When off, bubbles sit directly on your desktop wallpaper behind app windows."))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -237,10 +261,14 @@ struct BubbleSettingsView: View {
 
     private var pinnedStatusText: String {
         let count = store.pinnedEntries.count
-        let noun = isStickiesMode ? (count == 1 ? "sticky" : "stickies") : (count == 1 ? "bubble" : "bubbles")
         if count == 0 {
             return "Nothing pinned yet — click the pin icon on any open entry row."
         }
+        if isStarsMode {
+            let noun = count == 1 ? "celestial body" : "celestial bodies"
+            return "\(count) \(noun) in orbit."
+        }
+        let noun = isStickiesMode ? (count == 1 ? "sticky" : "stickies") : (count == 1 ? "bubble" : "bubbles")
         return "\(count) \(noun) pinned on your desktop."
     }
 
@@ -875,6 +903,45 @@ struct BubbleSettingsView: View {
         .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 
+    // MARK: Bubble Content Fields
+
+    private var bubbleContentCard: some View {
+        sectionBox(title: "Bubble Content") {
+            VStack(alignment: .leading, spacing: 11) {
+                Text("By default, bubbles display only the task title. Short-click any bubble to lock it in place and open its detail card.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                Divider()
+                featureToggle(
+                    title: "Subject & Type",
+                    detail: "Show the subject or entry type above the title.",
+                    keyPath: \.bubbleDisplay.showSubject
+                )
+                Divider()
+                featureToggle(
+                    title: "Due Date Badge",
+                    detail: "Show due date and overdue countdown pills on the bubble.",
+                    keyPath: \.bubbleDisplay.showDueDate
+                )
+                Divider()
+                featureToggle(
+                    title: "Priority Dot",
+                    detail: "Show a red indicator dot for high-priority tasks and summative exams.",
+                    keyPath: \.bubbleDisplay.showPriority
+                )
+                Divider()
+                featureToggle(
+                    title: "Tags",
+                    detail: "Show task tags below the title on the bubble.",
+                    keyPath: \.bubbleDisplay.showTags
+                )
+            }
+        }
+        .disabled(!settings.bubblesEnabled)
+        .opacity(settings.bubblesEnabled ? 1 : 0.5)
+    }
+
     // MARK: Optional Behavior Toggles (All ON by Default)
 
     private var behaviorCard: some View {
@@ -909,10 +976,206 @@ struct BubbleSettingsView: View {
                     detail: "Tilting your Mac or the Virtual Tilt Pad below pulls bubbles toward the lower side.",
                     keyPath: \.gravityEnabled
                 )
+                Divider()
+                featureToggle(
+                    title: "Wooden Stick",
+                    detail: "When a pinned task is ticked complete, its bubble stays marked with a red dot and the wooden stick appears in the top-left corner. Launch the stick to pierce completed bubbles — incomplete bubbles deflect it harmlessly.",
+                    keyPath: \.woodenStickEnabled
+                )
             }
         }
         .disabled(!settings.bubblesEnabled)
         .opacity(settings.bubblesEnabled ? 1 : 0.5)
+    }
+
+    // MARK: Star Mode Settings Cards
+
+    private var starSystemsCard: some View {
+        sectionBox(title: "Star Systems") {
+            VStack(alignment: .leading, spacing: 11) {
+                featureToggle(
+                    title: "Multi-System Mode",
+                    detail: "Partition pinned tasks into independent star systems with zero gravity between systems. Drag any star to move its entire system as a unit.",
+                    keyPath: \.star.multiSystemEnabled
+                )
+
+                if settings.star.multiSystemEnabled {
+                    Divider()
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Group Systems By")
+                                .font(.callout.weight(.medium))
+                            Text("Tasks inside each system are ranked by mass — the heaviest task sits at the center while lighter ones orbit around it.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Spacer(minLength: 8)
+                        Picker("Group Systems By", selection: binding(\.star.systemGrouping)) {
+                            ForEach(StarSystemGrouping.allCases) { grouping in
+                                Text(grouping.displayName).tag(grouping)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+                }
+            }
+        }
+        .disabled(!settings.bubblesEnabled)
+        .opacity(settings.bubblesEnabled ? 1 : 0.5)
+    }
+
+    private var starPhysicsAndOrbitsCard: some View {
+        sectionBox(title: "Physics & Orbits") {
+            VStack(alignment: .leading, spacing: 12) {
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("Gravity & Orbital Speed")
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        Text(String(format: "%.2f×", settings.star.gravityScale))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: binding(\.star.gravityScale),
+                        in: StarSettings.gravityScaleRange
+                    )
+                    Text("Scales the Newtonian gravitational constant G — stronger gravity produces tighter, faster orbits.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("Orbit Spacing")
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        Text(String(format: "%.2f×", settings.star.orbitSpacingScale))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: binding(\.star.orbitSpacingScale),
+                        in: StarSettings.orbitSpacingScaleRange
+                    )
+                    Text("Expands orbital radii across the full desktop width so celestial bodies and labels stay clearly separated.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Divider()
+
+                VStack(alignment: .leading, spacing: 5) {
+                    HStack {
+                        Text("Celestial Body Size")
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        Text("\(Int(settings.star.baseBodyDiameter.rounded())) pt")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                    Slider(
+                        value: binding(\.star.baseBodyDiameter),
+                        in: StarSettings.baseBodyDiameterRange
+                    )
+                }
+
+                Divider()
+
+                featureToggle(
+                    title: "Show Orbit Trails",
+                    detail: "Draw luminous fading trails behind moving celestial bodies and a trajectory preview while dragging.",
+                    keyPath: \.star.showOrbitTrails
+                )
+
+                Divider()
+
+                featureToggle(
+                    title: "Show Celestial Class & Mass",
+                    detail: "Display each body's astronomical type and real-world mass below its task title.",
+                    keyPath: \.star.showCelestialClass
+                )
+
+                if settings.bubblesEnabled && !store.pinnedEntries.isEmpty {
+                    Divider()
+                    HStack {
+                        Text("Reset all pinned bodies into balanced zero-momentum Keplerian orbits.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            NotificationCenter.default.post(name: BubbleAppNotification.arrangeBubbles, object: nil)
+                        } label: {
+                            Label("Re-establish Stable Orbits", systemImage: "arrow.triangle.2.circlepath")
+                                .font(.caption.weight(.medium))
+                        }
+                        .controlSize(.small)
+                    }
+                }
+            }
+        }
+        .disabled(!settings.bubblesEnabled)
+        .opacity(settings.bubblesEnabled ? 1 : 0.5)
+    }
+
+    private var starMassHierarchyCard: some View {
+        let columns = [
+            GridItem(.flexible(), spacing: 8),
+            GridItem(.flexible(), spacing: 8),
+            GridItem(.flexible(), spacing: 8)
+        ]
+        return sectionBox(title: "Celestial Mass Hierarchy") {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("In Auto mode, Memo matches higher-priority and closer-deadline tasks to heavier real-world celestial bodies (ordered lightest → heaviest). Right-click any body or edit its entry to choose a custom appearance.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                LazyVGrid(columns: columns, spacing: 8) {
+                    ForEach(CelestialBodyType.allCases) { body in
+                        HStack(spacing: 8) {
+                            ZStack {
+                                CosmicPreviewBackdrop()
+                                StarFaceView(
+                                    entry: Entry(title: body.title),
+                                    type: body,
+                                    diameter: 22,
+                                    showTitle: false,
+                                    seed: StarMetrics.deterministicSeed(for: body.rawValue)
+                                )
+                            }
+                            .frame(width: 38, height: 38)
+                            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                    .strokeBorder(BubbleColor.color(body.accentHex).opacity(0.32), lineWidth: 0.7)
+                            )
+
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(body.chineseName)
+                                    .font(.caption.weight(.semibold))
+                                    .lineLimit(1)
+                                Text(body.title)
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                Text(body.realWorldMassLabel)
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(6)
+                        .background(Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 9, style: .continuous))
+                    }
+                }
+            }
+        }
     }
 
     // MARK: Footer
@@ -1456,7 +1719,8 @@ struct BubblePreviewBadge: View {
                         entry: entry,
                         colorHex: colorHex,
                         opacity: settings.opacity,
-                        diameter: 48
+                        diameter: 48,
+                        displayFields: settings.bubbleDisplay
                     )
                 )
             }

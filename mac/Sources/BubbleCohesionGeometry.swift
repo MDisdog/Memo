@@ -155,7 +155,7 @@ enum BubbleCohesionGeometry {
 
             for (edge, rawStrength) in edges where rawStrength > 0.02 {
                 let strength = min(max(rawStrength, 0), 1)
-                let s = smoothstep(0, 1, strength)
+                let s = pow(smoothstep(0, 1, strength), 1.35)
                 let inward = edge.inwardNormal
                 let outward = CGVector(dx: -inward.dx, dy: -inward.dy)
                 let wallCoord: CGFloat
@@ -176,15 +176,15 @@ enum BubbleCohesionGeometry {
                 }
 
                 let clampedGap = max(0, gap)
-                let w = s * 0.48 * effR
+                let w = s * 0.58 * effR
                 let delta = effR - sqrt(max(0, effR * effR - w * w))
                 let contactEase = smoothstep(0, 1, 1.0 - min(clampedGap, 10.0) / 10.0)
                 let shiftMag = delta * contactEase
                 shiftsByID[body.id, default: .zero].dx += outward.dx * shiftMag
                 shiftsByID[body.id, default: .zero].dy += outward.dy * shiftMag
 
-                if clampedGap > 0.5 && clampedGap < 30.0 {
-                    let stretchMag = sin(.pi * min(clampedGap / 28.0, 1.0)) * s * 0.042
+                if clampedGap > 0.4 && clampedGap < 8.0 {
+                    let stretchMag = sin(.pi * min(clampedGap / 8.0, 1.0)) * s * 0.020
                     stretchByID[body.id, default: .zero].dx += outward.dx * stretchMag
                     stretchByID[body.id, default: .zero].dy += outward.dy * stretchMag
                 }
@@ -233,8 +233,8 @@ enum BubbleCohesionGeometry {
                 let strength = min(max(max(strengthA, strengthB), 0), 1)
                 guard strength > 0.02 else { continue }
 
-                let s = smoothstep(0, 1, strength)
-                let w = s * 0.46 * min(effRA, effRB)
+                let s = pow(smoothstep(0, 1, strength), 1.35)
+                let w = s * 0.55 * min(effRA, effRB)
                 let deltaA = effRA - sqrt(max(0, effRA * effRA - w * w))
                 let deltaB = effRB - sqrt(max(0, effRB * effRB - w * w))
                 let contactEase = smoothstep(0, 1, 1.0 - min(gap, 10.0) / 10.0)
@@ -244,16 +244,17 @@ enum BubbleCohesionGeometry {
                 shiftsByID[b.id, default: .zero].dx -= normal.dx * deltaB * contactEase
                 shiftsByID[b.id, default: .zero].dy -= normal.dy * deltaB * contactEase
 
-                if gap > 0.5 && gap < 28.0 {
-                    let stretchMag = sin(.pi * min(gap / 28.0, 1.0)) * s * 0.042
+                if gap > 0.4 && gap < 8.0 {
+                    let stretchMag = sin(.pi * min(gap / 8.0, 1.0)) * s * 0.020
                     stretchByID[a.id, default: .zero].dx += normal.dx * stretchMag
                     stretchByID[a.id, default: .zero].dy += normal.dy * stretchMag
                     stretchByID[b.id, default: .zero].dx -= normal.dx * stretchMag
                     stretchByID[b.id, default: .zero].dy -= normal.dy * stretchMag
                 }
 
-                let radiusRatio = min(max((effRB - effRA) / max(effRA + effRB, 1.0), -0.35), 0.35)
-                let laplaceSag = radiusRatio * 0.22 * w
+                // Exact Young-Laplace sagitta: smaller bubble's higher internal pressure bows the septum into the larger one.
+                let rawLaplaceSag = (w * w * (effRB - effRA)) / max(2.0 * effRA * effRB, 1.0)
+                let laplaceSag = min(max(rawLaplaceSag, -0.28 * w), 0.28 * w)
 
                 pendingPairs.append(
                     PendingPair(
@@ -277,7 +278,7 @@ enum BubbleCohesionGeometry {
             let effR = body.radius * scale
 
             var shift = shiftsByID[body.id] ?? .zero
-            let maxShift = effR * 0.16
+            let maxShift = effR * 0.22
             let shiftMag = hypot(shift.dx, shift.dy)
             if shiftMag > maxShift, shiftMag > 1e-4 {
                 let clampScale = maxShift / shiftMag
@@ -304,8 +305,8 @@ enum BubbleCohesionGeometry {
                     ? sqrt(max(0, effR * effR - max(0, wallDistance) * max(0, wallDistance)))
                     : 0
                 let gapVal = max(0, wallDistance - effR)
-                let filletArc = (0.16 + 0.22 * smoothstep(0, 1, edgeItem.strength))
-                    * (1.0 - 0.38 * min(gapVal / 30.0, 1.0))
+                let filletArc = (0.055 + 0.045 * smoothstep(0, 1, edgeItem.strength))
+                    * (1.0 - 0.5 * min(gapVal / 12.0, 1.0))
 
                 if penetration > 0.15 {
                     clipPlanesByID[body.id, default: []].append(
@@ -388,8 +389,8 @@ enum BubbleCohesionGeometry {
                 effectiveChord = 0
             }
 
-            let filletArc = (0.14 + 0.22 * smoothstep(0, 1, pair.strength))
-                * (1.0 - 0.40 * min(visualGap / 28.0, 1.0))
+            let filletArc = (0.055 + 0.045 * smoothstep(0, 1, pair.strength))
+                * (1.0 - 0.5 * min(visualGap / 12.0, 1.0))
 
             if effRA - distA > 0.15 {
                 clipPlanesByID[pair.idA, default: []].append(
@@ -439,8 +440,8 @@ enum BubbleCohesionGeometry {
             let vc = visualCenterByID[body.id] ?? (renderCenters[body.id] ?? body.position)
             var stretch = stretchByID[body.id] ?? .zero
             let stretchMag = hypot(stretch.dx, stretch.dy)
-            if stretchMag > 0.048, stretchMag > 1e-5 {
-                let sScale = 0.048 / stretchMag
+            if stretchMag > 0.024, stretchMag > 1e-5 {
+                let sScale = 0.024 / stretchMag
                 stretch.dx *= sScale
                 stretch.dy *= sScale
             }
@@ -501,7 +502,7 @@ enum BubbleCohesionGeometry {
                 let rPlane = limit / cosA
 
                 let depth = max(0, radius - plane.distance)
-                let k = min(max(depth * 0.95, 0.5), radius * 0.14)
+                let k = min(max(depth * 0.14, 0.45), radius * 0.032)
                 rFinal = smin(rFinal, rPlane, k: k)
             }
 

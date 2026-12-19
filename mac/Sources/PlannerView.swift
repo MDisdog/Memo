@@ -224,24 +224,25 @@ struct PlannerView: View {
                     .help("New entry (⌘N)")
                 }
                 ToolbarItem(placement: .automatic) {
-                    let isStickies = bubbleSettings.settings.displayMode == .stickies
+                    let mode = bubbleSettings.settings.displayMode
                     let hasPinned = !store.pinnedEntries.isEmpty
-                    let symbol: String = {
-                        if isStickies {
-                            return hasPinned ? "square.text.square.fill" : "square.text.square"
-                        }
-                        return hasPinned ? "circle.circle.fill" : "circle.circle"
-                    }()
+                    let symbol: String = switch mode {
+                    case .stickies: hasPinned ? "square.text.square.fill" : "square.text.square"
+                    case .stars: "sparkles"
+                    case .bubbles: hasPinned ? "circle.circle.fill" : "circle.circle"
+                    }
+                    let labelTitle: String = switch mode {
+                    case .stickies: "Desktop Stickies"
+                    case .stars: "Star Mode"
+                    case .bubbles: "Desktop Bubbles"
+                    }
                     Button {
                         isShowingBubbleSettings = true
                     } label: {
-                        Label(
-                            isStickies ? "Desktop Stickies" : "Desktop Bubbles",
-                            systemImage: symbol
-                        )
+                        Label(labelTitle, systemImage: symbol)
                     }
-                    .help(isStickies ? "Desktop Stickies & Bubbles settings" : "Desktop Bubbles & Stickies settings")
-                    .accessibilityLabel("Desktop Bubbles and Stickies settings")
+                    .help("Desktop Bubbles, Stickies & Star Mode settings")
+                    .accessibilityLabel("Desktop Bubbles, Stickies and Star Mode settings")
                 }
             }
         }
