@@ -250,6 +250,8 @@ struct StarSettings: Codable, Equatable {
     var multiSystemEnabled: Bool = false
     var systemGrouping: StarSystemGrouping = .subject
     var tidalCircularization: Double = 1.0
+    var slingshotModeEnabled: Bool = false
+    var collisionExplosionsEnabled: Bool = true
 
     static let `default` = StarSettings()
     static let gravityScaleRange: ClosedRange<Double> = 0.2...2.5
@@ -270,6 +272,8 @@ struct StarSettings: Codable, Equatable {
         case multiSystemEnabled
         case systemGrouping
         case tidalCircularization
+        case slingshotModeEnabled
+        case collisionExplosionsEnabled
     }
 
     init(from decoder: Decoder) throws {
@@ -284,6 +288,8 @@ struct StarSettings: Codable, Equatable {
         multiSystemEnabled = try container.decodeIfPresent(Bool.self, forKey: .multiSystemEnabled) ?? d.multiSystemEnabled
         systemGrouping = try container.decodeIfPresent(StarSystemGrouping.self, forKey: .systemGrouping) ?? d.systemGrouping
         tidalCircularization = try container.decodeIfPresent(Double.self, forKey: .tidalCircularization) ?? d.tidalCircularization
+        slingshotModeEnabled = try container.decodeIfPresent(Bool.self, forKey: .slingshotModeEnabled) ?? d.slingshotModeEnabled
+        collisionExplosionsEnabled = try container.decodeIfPresent(Bool.self, forKey: .collisionExplosionsEnabled) ?? d.collisionExplosionsEnabled
     }
 
     var clamped: StarSettings {

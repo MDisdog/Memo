@@ -1647,6 +1647,105 @@ struct PlannerTests {
         check(magSnappedNear.snappedX == 360 && magSnappedNear.snappedY == 200,
               "magneticSnappedOrigin snaps to nearby stickies within neighborProximity")
 
+        // StickyLayoutGeometry.resolvedScreenBounds: multi-monitor center containment, largest overlap, and fallback.
+        let primaryScreen = (
+            frame: CGRect(x: 0, y: 0, width: 1440, height: 900),
+            visibleFrame: CGRect(x: 0, y: 0, width: 1440, height: 875)
+        )
+        let secondaryScreen = (
+            frame: CGRect(x: 1440, y: 0, width: 1920, height: 1080),
+            visibleFrame: CGRect(x: 1440, y: 0, width: 1920, height: 1055)
+        )
+        let fallbackBounds = primaryScreen.visibleFrame
+        let cardOnSecondary = CGRect(x: 1800, y: 400, width: 232, height: 196)
+        check(StickyLayoutGeometry.resolvedScreenBounds(
+            for: cardOnSecondary,
+            screenFrames: [primaryScreen, secondaryScreen],
+            fallback: fallbackBounds
+        ) == secondaryScreen.visibleFrame,
+              "resolvedScreenBounds selects secondary visibleFrame when card center is inside secondary display")
+
+        let cardStraddling = CGRect(x: 1380, y: 1200, width: 200, height: 160)
+        let cardMostlySecondary = CGRect(x: 1390, y: 700, width: 200, height: 160)
+        check(StickyLayoutGeometry.resolvedScreenBounds(
+            for: cardMostlySecondary,
+            screenFrames: [primaryScreen, secondaryScreen],
+            fallback: fallbackBounds
+        ) == secondaryScreen.visibleFrame,
+              "resolvedScreenBounds picks screen with largest visibleFrame intersection when straddling")
+        check(StickyLayoutGeometry.resolvedScreenBounds(
+            for: cardStraddling,
+            screenFrames: [primaryScreen, secondaryScreen],
+            fallback: fallbackBounds
+        ) == fallbackBounds,
+              "resolvedScreenBounds falls back when card is outside all screens")
+
+        // StickyLayoutGeometry.settledDropFrame: micro-move suppression, edge snap, option bypass, disabled snap, and secondary display.
+        let nearEdgeStart = CGRect(x: StickyLayoutGeometry.edgeMargin + 5, y: 300, width: 232, height: 196)
+        let microDrop = StickyLayoutGeometry.settledDropFrame(
+            droppedFrame: CGRect(x: nearEdgeStart.origin.x + 0.4, y: nearEdgeStart.origin.y + 0.4, width: 232, height: 196),
+            startFrame: nearEdgeStart,
+            bounds: screenBounds,
+            otherFrames: [],
+            isCollapsed: false,
+            snapEnabled: true,
+            optionBypass: false
+        )
+        check(!microDrop.didMove && !microDrop.didSnap && microDrop.frame == nearEdgeStart,
+              "settledDropFrame suppresses snapping and movement when dragged less than 1 pt")
+
+        let edgeDropStart = CGRect(x: 200, y: 300, width: 232, height: 196)
+        let edgeDrop = StickyLayoutGeometry.settledDropFrame(
+            droppedFrame: CGRect(x: StickyLayoutGeometry.edgeMargin + 7, y: 300, width: 232, height: 196),
+            startFrame: edgeDropStart,
+            bounds: screenBounds,
+            otherFrames: [],
+            isCollapsed: false,
+            snapEnabled: true,
+            optionBypass: false
+        )
+        check(edgeDrop.didMove && edgeDrop.didSnap && edgeDrop.frame.origin.x == StickyLayoutGeometry.edgeMargin,
+              "settledDropFrame snaps to screen edge margin when released within snapThreshold")
+
+        let optionDrop = StickyLayoutGeometry.settledDropFrame(
+            droppedFrame: CGRect(x: StickyLayoutGeometry.edgeMargin + 7, y: 300, width: 232, height: 196),
+            startFrame: edgeDropStart,
+            bounds: screenBounds,
+            otherFrames: [],
+            isCollapsed: false,
+            snapEnabled: true,
+            optionBypass: true
+        )
+        check(optionDrop.didMove && !optionDrop.didSnap && optionDrop.frame.origin.x == StickyLayoutGeometry.edgeMargin + 7,
+              "settledDropFrame skips snapping when optionBypass is true")
+
+        let snapOffDrop = StickyLayoutGeometry.settledDropFrame(
+            droppedFrame: CGRect(x: StickyLayoutGeometry.edgeMargin + 7, y: 300, width: 232, height: 196),
+            startFrame: edgeDropStart,
+            bounds: screenBounds,
+            otherFrames: [],
+            isCollapsed: false,
+            snapEnabled: false,
+            optionBypass: false
+        )
+        check(snapOffDrop.didMove && !snapOffDrop.didSnap && snapOffDrop.frame.origin.x == StickyLayoutGeometry.edgeMargin + 7,
+              "settledDropFrame skips snapping when snapEnabled is false")
+
+        let secondaryDrop = StickyLayoutGeometry.settledDropFrame(
+            droppedFrame: CGRect(x: secondaryScreen.visibleFrame.minX + StickyLayoutGeometry.edgeMargin + 6, y: 1200, width: 232, height: 196),
+            startFrame: CGRect(x: 1700, y: 500, width: 232, height: 196),
+            bounds: secondaryScreen.visibleFrame,
+            otherFrames: [],
+            isCollapsed: false,
+            snapEnabled: true,
+            optionBypass: false
+        )
+        check(secondaryDrop.didMove
+              && secondaryDrop.didSnap
+              && secondaryDrop.frame.origin.x == secondaryScreen.visibleFrame.minX + StickyLayoutGeometry.edgeMargin
+              && secondaryDrop.frame.maxY == secondaryScreen.visibleFrame.maxY,
+              "settledDropFrame clamps and snaps cleanly within secondary display visibleFrame")
+
         // StickyLayoutGeometry.resizedFrame: dragging down increases height, dragging up shrinks, dragging right widens, top-left stays anchored.
         let resizeStart = CGRect(x: 400, y: 400, width: 240, height: 200)
         let draggedDown = StickyLayoutGeometry.resizedFrame(
@@ -1680,6 +1779,76 @@ struct PlannerTests {
               && draggedPastLimits.minX == resizeStart.minX
               && draggedPastLimits.maxY == resizeStart.maxY,
               "sticky resize clamps safely to minWidth/maxHeight/bounds without drifting top-left")
+
+        // StickyLayoutGeometry.resizedFrame multi-edge support (.left, .right, .bottom, .bottomLeft).
+        let leftExpanded = StickyLayoutGeometry.resizedFrame(
+            from: resizeStart,
+            screenDelta: CGSize(width: -70, height: -40),
+            edge: .left,
+            bounds: screenBounds
+        )
+        check(leftExpanded.width == 310
+              && leftExpanded.maxX == resizeStart.maxX
+              && leftExpanded.height == resizeStart.height
+              && leftExpanded.maxY == resizeStart.maxY,
+              "left-edge resize widens while anchoring right and top edges and ignoring vertical delta")
+
+        let leftClampedMin = StickyLayoutGeometry.resizedFrame(
+            from: resizeStart,
+            screenDelta: CGSize(width: 500, height: 0),
+            edge: .left,
+            bounds: screenBounds
+        )
+        check(leftClampedMin.width == StickyLayoutGeometry.minWidth
+              && leftClampedMin.maxX == resizeStart.maxX,
+              "left-edge resize clamps to minWidth while keeping maxX anchored")
+
+        let leftClampedBounds = StickyLayoutGeometry.resizedFrame(
+            from: resizeStart,
+            screenDelta: CGSize(width: -600, height: 0),
+            edge: .left,
+            bounds: screenBounds
+        )
+        check(leftClampedBounds.minX == screenBounds.minX
+              && leftClampedBounds.maxX == resizeStart.maxX
+              && leftClampedBounds.width == min(StickyLayoutGeometry.maxWidth, resizeStart.maxX - screenBounds.minX),
+              "left-edge resize clamps to bounds.minX while keeping maxX anchored")
+
+        let rightEdge = StickyLayoutGeometry.resizedFrame(
+            from: resizeStart,
+            screenDelta: CGSize(width: 65, height: -90),
+            edge: .right,
+            bounds: screenBounds
+        )
+        check(rightEdge.width == 305
+              && rightEdge.minX == resizeStart.minX
+              && rightEdge.height == resizeStart.height
+              && rightEdge.maxY == resizeStart.maxY,
+              "right-edge resize widens while anchoring left edge and ignoring vertical delta")
+
+        let bottomEdge = StickyLayoutGeometry.resizedFrame(
+            from: resizeStart,
+            screenDelta: CGSize(width: 90, height: -55),
+            edge: .bottom,
+            bounds: screenBounds
+        )
+        check(bottomEdge.height == 255
+              && bottomEdge.maxY == resizeStart.maxY
+              && bottomEdge.minX == resizeStart.minX
+              && bottomEdge.width == resizeStart.width,
+              "bottom-edge resize changes height while anchoring top edge and ignoring horizontal delta")
+
+        let bottomLeft = StickyLayoutGeometry.resizedFrame(
+            from: resizeStart,
+            screenDelta: CGSize(width: -50, height: -75),
+            edge: .bottomLeft,
+            bounds: screenBounds
+        )
+        check(bottomLeft.width == 290
+              && bottomLeft.height == 275
+              && bottomLeft.maxX == resizeStart.maxX
+              && bottomLeft.maxY == resizeStart.maxY,
+              "bottom-left corner resize adjusts width and height while anchoring top-right corner")
 
         // StickyPreset applies and matches cleanly.
         var presetTarget = StickySettings.default
@@ -2487,7 +2656,8 @@ struct PlannerTests {
                   "K=\(kCore) multi-star system with 8 satellites stays collision-free over 30 s (minGap=\(String(format: "%.1f", kMinGap))pt, baryDrift=\(String(format: "%.1f", kBaryDrift))pt)")
         }
 
-        // 6j. Drag-and-flick perturbation in 12-body binary system re-stabilizes cleanly with zero collisions in t=6..10 s.
+        // 6j. Drag-and-flick perturbation in 12-body binary system re-stabilizes cleanly with zero collisions in t=11..15 s
+        // (allows any body disrupted by the high-speed core flick to finish its 6.2 s stream + 2.0 s accretion + settle cycle).
         var perturbWorld = StarPhysicsWorld(
             bodies: denseSpecs.map { s in
                 StarBody(id: s.id, position: CGPoint(x: denseBounds.midX, y: denseBounds.midY), mass: s.mass, rawMass: s.mass, radius: s.radius, celestialType: s.type)
@@ -2501,9 +2671,13 @@ struct PlannerTests {
             perturbWorld.endDrag(id: dragTarget, time: 0.04)
         }
         var postSettleMinGap: CGFloat = .infinity
-        for tick in 0..<1200 { // 10.0 s at 120 Hz
+        var allIntactPostSettle = true
+        for tick in 0..<1800 { // 15.0 s at 120 Hz
             perturbWorld.step(dt: 1.0 / 120.0, bounds: denseBounds, settings: denseSettings)
-            if tick >= 720 { // final 4 seconds (t = 6..10 s)
+            if tick >= 1320 { // final 4 seconds (t = 11..15 s)
+                if perturbWorld.bodies.contains(where: \.isDisrupted) {
+                    allIntactPostSettle = false
+                }
                 for i in 0..<(perturbWorld.bodies.count - 1) {
                     for j in (i + 1)..<perturbWorld.bodies.count {
                         let a = perturbWorld.bodies[i]
@@ -2514,8 +2688,252 @@ struct PlannerTests {
                 }
             }
         }
-        check(postSettleMinGap > 10.0,
-              "12-body binary system re-stabilizes cleanly after drag-and-flick perturbation (t=6..10s minGap=\(String(format: "%.1f", postSettleMinGap))pt)")
+        check(postSettleMinGap > 10.0 && allIntactPostSettle,
+              "12-body binary system re-stabilizes cleanly after drag-and-flick perturbation (t=11..15s minGap=\(String(format: "%.1f", postSettleMinGap))pt)")
+
+        // 6k. Gravity Slingshot Mode settings round-trip & legacy default.
+        var slingSettings = StarSettings.default
+        slingSettings.slingshotModeEnabled = true
+        let encodedSling = try! JSONEncoder().encode(slingSettings)
+        let decodedSling = try! JSONDecoder().decode(StarSettings.self, from: encodedSling).clamped
+        let legacyStarJSON = Data(#"{"gravityScale":1.0,"orbitSpacingScale":1.0}"#.utf8)
+        let decodedLegacySling = try! JSONDecoder().decode(StarSettings.self, from: legacyStarJSON)
+        check(decodedSling.slingshotModeEnabled == true && decodedLegacySling.slingshotModeEnabled == false,
+              "StarSettings.slingshotModeEnabled round-trips cleanly and defaults to false on legacy JSON")
+
+        // 6l. arrangeForSlingshot with 12 bodies creates 3 gravity anchors, 1 ready projectile, and 8 queued projectiles in a row behind launchPoint.
+        var slingArena = StarPhysicsWorld(
+            bodies: denseSpecs.map { s in
+                StarBody(id: s.id, position: CGPoint(x: denseBounds.midX, y: denseBounds.midY), mass: s.mass, rawMass: s.mass, radius: s.radius, celestialType: s.type)
+            }
+        )
+        slingArena.arrangeForSlingshot(bounds: denseBounds, gravityScale: 1.0, spacingScale: 1.0)
+        let slingAnchors = slingArena.bodies.filter(\.isPrimary)
+        let slingReady = slingArena.bodies.filter { $0.slingshotState == .ready }
+        let slingQueued = slingArena.bodies.compactMap { b -> (slot: Int, body: StarBody)? in
+            if case .queued(let idx) = b.slingshotState { return (idx, b) }
+            return nil
+        }.sorted { $0.slot < $1.slot }
+        let lp = slingArena.resolvedSlingshotLaunchPoint(in: denseBounds)
+        var slingMinInitGap: CGFloat = .infinity
+        for i in 0..<(slingArena.bodies.count - 1) {
+            for j in (i + 1)..<slingArena.bodies.count {
+                let a = slingArena.bodies[i]
+                let b = slingArena.bodies[j]
+                let effRA: CGFloat
+                if case .queued = a.slingshotState { effRA = a.radius * StarPhysicsTuning.slingshotQueueScale } else { effRA = a.radius }
+                let effRB: CGFloat
+                if case .queued = b.slingshotState { effRB = b.radius * StarPhysicsTuning.slingshotQueueScale } else { effRB = b.radius }
+                let g = hypot(b.position.x - a.position.x, b.position.y - a.position.y) - (effRA + effRB)
+                slingMinInitGap = min(slingMinInitGap, g)
+            }
+        }
+        let anchorXs = slingAnchors.map(\.position.x)
+        let anchorSpread = (anchorXs.max() ?? 0) - (anchorXs.min() ?? 0)
+        let readyToFirstDist: CGFloat
+        let expectedReadyQueueDist: CGFloat
+        if let rBody = slingReady.first, let q0 = slingQueued.first?.body {
+            readyToFirstDist = hypot(q0.position.x - rBody.position.x, q0.position.y - rBody.position.y)
+            expectedReadyQueueDist = rBody.radius + q0.radius * StarPhysicsTuning.slingshotQueueScale + 75.0
+        } else {
+            readyToFirstDist = 0
+            expectedReadyQueueDist = 999
+        }
+        check(slingAnchors.count == 3 && slingReady.count == 1 && slingQueued.count == 8
+              && slingQueued.map(\.slot) == Array(0..<8)
+              && anchorSpread > denseBounds.width * 0.25
+              && slingMinInitGap > 8.0
+              && hypot(slingReady[0].position.x - lp.x, slingReady[0].position.y - lp.y) < 1.0
+              && readyToFirstDist >= expectedReadyQueueDist
+              && slingReady.allSatisfy { $0.speed == 0 && $0.mass < 1.0 }
+              && slingQueued.allSatisfy { $0.body.speed == 0 && $0.body.mass < 1.0 }
+              && slingAnchors.allSatisfy { $0.homePosition != nil && $0.mass >= 260.0 },
+              "arrangeForSlingshot builds 3 gravity anchors, 1 ready body at launch point, and 8 queued bodies with clear separation (spread=\(Int(anchorSpread))pt, minGap=\(Int(slingMinInitGap))pt, readyToQ0=\(Int(readyToFirstDist))pt)")
+
+        // 6m. Off-screen fly-out & timed return (1.5...6.5 s).
+        var returnWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "well", position: CGPoint(x: denseBounds.midX, y: denseBounds.midY), mass: 360, isPrimary: true, radius: 42, celestialType: .redGiant, homePosition: CGPoint(x: denseBounds.midX, y: denseBounds.midY)),
+            StarBody(id: "probe", position: CGPoint(x: denseBounds.maxX - 80, y: denseBounds.midY), velocity: CGVector(dx: 1350, dy: 120), mass: 0.25, radius: 24, celestialType: .comet)
+        ])
+        var exitedAt: Double?
+        var returnedAt: Double?
+        var maxOutDist: CGFloat = 0
+        for tick in 1..<(10 * 120) {
+            returnWorld.step(dt: 1.0 / 120.0, bounds: denseBounds, settings: slingSettings)
+            let p = returnWorld.bodies[1].position
+            let t = Double(tick) / 120.0
+            let dxOut = p.x < denseBounds.minX ? denseBounds.minX - p.x : (p.x > denseBounds.maxX ? p.x - denseBounds.maxX : 0)
+            let dyOut = p.y < denseBounds.minY ? denseBounds.minY - p.y : (p.y > denseBounds.maxY ? p.y - denseBounds.maxY : 0)
+            let outD = hypot(dxOut, dyOut)
+            maxOutDist = max(maxOutDist, outD)
+            if exitedAt == nil && outD > 1.0 {
+                exitedAt = t
+            } else if exitedAt != nil && returnedAt == nil && outD <= 0.0 {
+                returnedAt = t
+                break
+            }
+        }
+        let returnDuration = (returnedAt ?? 99.0) - (exitedAt ?? 0.0)
+        check(exitedAt != nil && returnedAt != nil && maxOutDist > 200.0
+              && returnDuration >= 1.5 && returnDuration <= 6.5
+              && returnWorld.bodies[1].velocity.dx.isFinite && returnWorld.bodies[1].velocity.dy.isFinite,
+              "slingshot projectile flies off-screen and curves back cleanly in \(String(format: "%.2f", returnDuration)) s (maxOut=\(Int(maxOutDist))pt)")
+
+        // 6n. Gravity-assist deflection & trajectory preview match simulation.
+        var assistWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "aWell", position: CGPoint(x: 720, y: 430), mass: 420, isPrimary: true, radius: 44, celestialType: .blackHole, homePosition: CGPoint(x: 720, y: 430)),
+            StarBody(id: "aProbe", position: CGPoint(x: 420, y: 310), velocity: CGVector(dx: 380, dy: 0), mass: 0.25, radius: 22, celestialType: .comet)
+        ])
+        let previewPts = assistWorld.predictTrajectory(
+            for: "aProbe",
+            steps: 36,
+            dt: 1.0 / 30.0,
+            bounds: denseBounds,
+            gravityScale: 1.0,
+            slingshotMode: true
+        )
+        let initDir = atan2(assistWorld.bodies[1].velocity.dy, assistWorld.bodies[1].velocity.dx)
+        for _ in 0..<36 {
+            assistWorld.step(dt: 1.0 / 30.0, bounds: denseBounds, settings: slingSettings)
+        }
+        let endDir = atan2(assistWorld.bodies[1].velocity.dy, assistWorld.bodies[1].velocity.dx)
+        let deflection = abs(endDir - initDir)
+        let previewErr = previewPts.last.map { hypot($0.x - assistWorld.bodies[1].position.x, $0.y - assistWorld.bodies[1].position.y) } ?? 999
+        check(deflection > 0.15 && previewErr < 2.0,
+              "slingshot gravity well bends trajectory and predictTrajectory matches simulation (deflection=\(String(format: "%.2f", deflection)) rad, err=\(String(format: "%.2f", previewErr))pt)")
+
+        // 6o. Dragging a gravity anchor updates its homePosition and keeps it anchored over 2 s.
+        var anchorWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "dragWell", position: CGPoint(x: 500, y: 430), mass: 360, isPrimary: true, radius: 40, celestialType: .redGiant, homePosition: CGPoint(x: 500, y: 430)),
+            StarBody(id: "nearSat", position: CGPoint(x: 680, y: 430), velocity: CGVector(dx: 0, dy: 240), mass: 0.25, radius: 22, celestialType: .comet)
+        ])
+        let newHome = CGPoint(x: 920, y: 520)
+        anchorWorld.beginDrag(id: "dragWell", at: CGPoint(x: 500, y: 430), time: 0.0)
+        anchorWorld.drag(id: "dragWell", to: newHome, time: 0.1)
+        anchorWorld.endDrag(id: "dragWell", time: 0.1, slingshotMode: true)
+        for _ in 0..<240 {
+            anchorWorld.step(dt: 1.0 / 120.0, bounds: denseBounds, settings: slingSettings)
+        }
+        let anchorDrift = hypot(anchorWorld.bodies[0].position.x - newHome.x, anchorWorld.bodies[0].position.y - newHome.y)
+        check(anchorWorld.bodies[0].homePosition == newHome && anchorDrift < 5.0,
+              "dragging a slingshot gravity anchor updates its homePosition and holds steady (drift=\(String(format: "%.2f", anchorDrift))pt)")
+
+        // 6p. Arcade launch transitions ready -> free, promotes queued(0) -> advancing, and glides smoothly into launchPoint.
+        var queueWorld = slingArena
+        let readyID = queueWorld.bodies.first { $0.slingshotState == .ready }!.id
+        let q0ID = queueWorld.bodies.first { $0.slingshotState == .queued(0) }!.id
+        let q1ID = queueWorld.bodies.first { $0.slingshotState == .queued(1) }!.id
+        let launchOrigin = queueWorld.resolvedSlingshotLaunchPoint(in: denseBounds)
+        let q0StartPos = queueWorld.body(id: q0ID)!.position
+        let q0StartDist = hypot(q0StartPos.x - launchOrigin.x, q0StartPos.y - launchOrigin.y)
+        queueWorld.beginDrag(id: readyID, at: launchOrigin, time: 0.0)
+        queueWorld.drag(id: readyID, to: CGPoint(x: launchOrigin.x - 110, y: launchOrigin.y - 40), time: 0.1)
+        queueWorld.endDrag(id: readyID, time: 0.1, slingshotMode: true)
+        let launchedBody = queueWorld.body(id: readyID)!
+        let q0AfterRelease = queueWorld.body(id: q0ID)!
+        let q1AfterRelease = queueWorld.body(id: q1ID)!
+        check(launchedBody.slingshotState == .free && launchedBody.speed > 200.0
+              && q0AfterRelease.slingshotState == .advancing
+              && q1AfterRelease.slingshotState == .queued(0),
+              "launching ready projectile frees it and promotes queued(0) -> advancing while shifting remaining queue")
+        for _ in 0..<30 { // 0.25 s at 120 Hz
+            queueWorld.step(dt: 1.0 / 120.0, bounds: denseBounds, settings: slingSettings)
+        }
+        let q0Mid = queueWorld.body(id: q0ID)!
+        let q0MidDist = hypot(q0Mid.position.x - launchOrigin.x, q0Mid.position.y - launchOrigin.y)
+        let smoothlyMidway = (q0Mid.slingshotState == .advancing) && q0MidDist > 15.0 && q0MidDist < (q0StartDist - 10.0)
+        for _ in 0..<150 { // total 1.5 s
+            queueWorld.step(dt: 1.0 / 120.0, bounds: denseBounds, settings: slingSettings)
+        }
+        let q0Final = queueWorld.body(id: q0ID)!
+        let q0FinalDist = hypot(q0Final.position.x - launchOrigin.x, q0Final.position.y - launchOrigin.y)
+        check(smoothlyMidway && q0Final.slingshotState == .ready && q0FinalDist < 2.0,
+              "advancing projectile glides gradually (0.25s dist=\(Int(q0MidDist))/\(Int(q0StartDist))pt) and seats ready at launchPoint within 1.5s (finalDist=\(String(format: "%.2f", q0FinalDist))pt)")
+
+        // 6q. Moving the launch point snaps ready body, flips queue direction near left edge, and ignores free-flying bodies.
+        let freePosBeforeMove = queueWorld.body(id: readyID)!.position
+        let edgeLP = CGPoint(x: denseBounds.minX + 70, y: denseBounds.minY + 180)
+        queueWorld.setSlingshotLaunchPoint(edgeLP, bounds: denseBounds, snapReadyBody: true)
+        let movedDirX = queueWorld.slingshotQueueDirectionX(launchPoint: edgeLP, bounds: denseBounds)
+        let readyAfterMove = queueWorld.body(id: q0ID)!
+        let freePosAfterMove = queueWorld.body(id: readyID)!.position
+        let edgeSlots = queueWorld.slingshotQueueSlotPositions(bounds: denseBounds)
+        let allSlotsInBounds = edgeSlots.orderedSlotCenters.allSatisfy { pt in
+            denseBounds.insetBy(dx: 8, dy: 8).contains(pt)
+        }
+        check(movedDirX > 0
+              && hypot(readyAfterMove.position.x - edgeLP.x, readyAfterMove.position.y - edgeLP.y) < 1.0
+              && freePosAfterMove == freePosBeforeMove
+              && allSlotsInBounds,
+              "moving launch point near left edge flips queue right, snaps ready body, keeps slots in bounds, and leaves flying body unaffected")
+
+        // 6r. Small click/cancelled pull on ready body does NOT launch and glides back to launchPoint.
+        var cancelWorld = slingArena
+        let cancelID = cancelWorld.bodies.first { $0.slingshotState == .ready }!.id
+        let cancelOrigin = cancelWorld.resolvedSlingshotLaunchPoint(in: denseBounds)
+        cancelWorld.beginDrag(id: cancelID, at: cancelOrigin, time: 0.0)
+        cancelWorld.drag(id: cancelID, to: CGPoint(x: cancelOrigin.x + 4, y: cancelOrigin.y + 2), time: 0.05)
+        cancelWorld.endDrag(id: cancelID, time: 0.05, slingshotMode: true)
+        for _ in 0..<60 {
+            cancelWorld.step(dt: 1.0 / 120.0, bounds: denseBounds, settings: slingSettings)
+        }
+        let cancelBody = cancelWorld.body(id: cancelID)!
+        let cancelDist = hypot(cancelBody.position.x - cancelOrigin.x, cancelBody.position.y - cancelOrigin.y)
+        check(cancelBody.slingshotState == .ready && cancelBody.speed == 0 && cancelDist < 1.0
+              && cancelWorld.bodies.filter { $0.slingshotState == .advancing }.isEmpty,
+              "tiny pull or click on ready body stays ready without advancing queue (dist=\(String(format: "%.2f", cancelDist))pt)")
+
+        // 6s. Launched projectile accumulates km flight distance and automatically returns to the waiting queue instead of orbiting forever.
+        var autoReturnWorld = slingArena
+        let retID = autoReturnWorld.bodies.first { $0.slingshotState == .ready }!.id
+        let retOrigin = autoReturnWorld.resolvedSlingshotLaunchPoint(in: denseBounds)
+        autoReturnWorld.beginDrag(id: retID, at: retOrigin, time: 0.0)
+        autoReturnWorld.drag(id: retID, to: CGPoint(x: retOrigin.x - 160, y: retOrigin.y - 60), time: 0.1)
+        autoReturnWorld.endDrag(id: retID, time: 0.1, slingshotMode: true)
+        var peakFlightDistPt: CGFloat = 0
+        var sawReturning = false
+        var redocked = false
+        for _ in 0..<(16 * 120) {
+            autoReturnWorld.step(dt: 1.0 / 120.0, bounds: denseBounds, settings: slingSettings)
+            guard let b = autoReturnWorld.body(id: retID) else { break }
+            peakFlightDistPt = max(peakFlightDistPt, b.flightDistancePt)
+            if b.slingshotState == .returning {
+                sawReturning = true
+            } else if sawReturning {
+                if case .queued = b.slingshotState {
+                    redocked = true
+                    break
+                } else if b.slingshotState == .ready {
+                    redocked = true
+                    break
+                }
+            }
+        }
+        let formattedDist = StarPhysicsTuning.formatDistanceKm(peakFlightDistPt)
+        check(peakFlightDistPt > 200.0 && formattedDist.hasSuffix(" km") && sawReturning && redocked,
+              "launched projectile tracks km distance (\(formattedDist)), auto-returns, and redocks into queue without staying trapped in orbit")
+
+        // 6t. recommendedSlingshotTrajectory returns a collision-free gravity-boosted fastest path.
+        let recOpt = slingArena.recommendedSlingshotTrajectory(bounds: denseBounds, gravityScale: 1.0)
+        var recCollisionFree = false
+        var recSpeedGain: CGFloat = 0
+        if let rec = recOpt {
+            let launchSpd = hypot(rec.launchVelocity.dx, rec.launchVelocity.dy)
+            recSpeedGain = rec.peakSpeedPtPerSec - launchSpd
+            let wellBodies = slingArena.bodies.filter(\.isPrimary)
+            let rReady = slingArena.bodies.first { $0.slingshotState == .ready }?.radius ?? 28.0
+            recCollisionFree = rec.path.allSatisfy { pt in
+                wellBodies.allSatisfy { w in
+                    hypot(pt.x - w.position.x, pt.y - w.position.y) >= (w.radius + rReady + 2.0)
+                }
+            }
+        }
+        check(recOpt != nil
+              && (recOpt?.path.count ?? 0) >= 20
+              && (recOpt.map { denseBounds.contains($0.suggestedPullPoint) } ?? false)
+              && recCollisionFree
+              && recSpeedGain > 0,
+              "recommendedSlingshotTrajectory finds a collision-free gravity-boosted path (points=\(recOpt?.path.count ?? 0), speedGain=+\(Int(recSpeedGain))pt/s)")
 
         // 7. Momentum conservation in elastic body-body collision (gravity disabled).
         var collisionWorld = StarPhysicsWorld(bodies: [
@@ -2531,6 +2949,169 @@ struct PlannerTests {
         check(abs(pAfter.dx - pBefore.dx) < 1e-2 && abs(pAfter.dy - pBefore.dy) < 1e-2
               && collisionWorld.bodies[1].velocity.dx > collisionWorld.bodies[0].velocity.dx,
               "elastic celestial collision conserves linear momentum and separates bodies")
+
+        // 7b. Excitation -> Auto-Settle: strong flick triggers free flight then smoothly settles back to zero.
+        let exciteBounds = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        var exciteWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "sun", position: CGPoint(x: 600, y: 400), mass: 300, rawMass: 300, radius: 36, celestialType: .mainSequenceStar),
+            StarBody(id: "planet", position: CGPoint(x: 780, y: 400), mass: 4, rawMass: 4, radius: 22, celestialType: .rockyPlanet)
+        ])
+        exciteWorld.arrangeInStableOrbits(bounds: exciteBounds, gravityScale: 1.0, spacingScale: 1.0, enforceHierarchy: true)
+        let startPlanetPos = exciteWorld.body(id: "planet")!.position
+        let startPlanetR = hypot(startPlanetPos.x - 600, startPlanetPos.y - 400)
+        exciteWorld.beginDrag(id: "planet", at: startPlanetPos, time: 0.0)
+        exciteWorld.drag(id: "planet", to: CGPoint(x: startPlanetPos.x + 28, y: startPlanetPos.y + 8), time: 0.02)
+        exciteWorld.drag(id: "planet", to: CGPoint(x: startPlanetPos.x + 56, y: startPlanetPos.y + 18), time: 0.04)
+        exciteWorld.endDrag(id: "planet", time: 0.04)
+        let excitementAfterFlick = exciteWorld.body(id: "planet")!.excitement
+        var exciteSettings = StarSettings.default
+        exciteSettings.tidalCircularization = 1.0
+        var maxRadialDrift: CGFloat = 0
+        for _ in 0..<180 { // first 1.5 s at 120 Hz (free flight window)
+            exciteWorld.step(dt: 1.0 / 120.0, bounds: exciteBounds, settings: exciteSettings)
+            if let p = exciteWorld.body(id: "planet"), let s = exciteWorld.body(id: "sun") {
+                let r = hypot(p.position.x - s.position.x, p.position.y - s.position.y)
+                maxRadialDrift = max(maxRadialDrift, abs(r - startPlanetR))
+            }
+        }
+        for _ in 0..<600 { // additional 5.0 s (total 6.5 s idle)
+            exciteWorld.step(dt: 1.0 / 120.0, bounds: exciteBounds, settings: exciteSettings)
+        }
+        let settledPlanet = exciteWorld.body(id: "planet")!
+        let settledSun = exciteWorld.body(id: "sun")!
+        let sdx = settledPlanet.position.x - settledSun.position.x
+        let sdy = settledPlanet.position.y - settledSun.position.y
+        let sDist = max(hypot(sdx, sdy), 1.0)
+        let settledVr = abs(((settledPlanet.velocity.dx - settledSun.velocity.dx) * sdx + (settledPlanet.velocity.dy - settledSun.velocity.dy) * sdy) / sDist)
+        check(excitementAfterFlick >= 0.99 && maxRadialDrift > 25.0
+              && settledPlanet.excitement == 0.0 && settledVr < 15.0,
+              "flicked satellite flies freely then auto-settles (excite=\(String(format: "%.2f", excitementAfterFlick)), maxDrift=\(Int(maxRadialDrift))pt, finalVr=\(String(format: "%.1f", settledVr))pt/s)")
+
+        // 7c. Collision wake-up & lively bounce under tidal=1.0, then auto-settle.
+        var wakeColWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "wcA", position: CGPoint(x: 400, y: 400), velocity: CGVector(dx: 220, dy: 0), mass: 10, radius: 30, celestialType: .rockyPlanet),
+            StarBody(id: "wcB", position: CGPoint(x: 458, y: 400), velocity: .zero, mass: 10, radius: 30, celestialType: .rockyPlanet)
+        ])
+        var wakeColSettings = StarSettings.default
+        wakeColSettings.gravityScale = 0.0
+        wakeColSettings.tidalCircularization = 1.0
+        wakeColWorld.step(dt: 1.0 / 120.0, bounds: starBounds, settings: wakeColSettings)
+        let struckBody = wakeColWorld.body(id: "wcB")!
+        let struckSpeedAfterImpact = struckBody.speed
+        for _ in 0..<720 { // 6.0 s idle
+            wakeColWorld.step(dt: 1.0 / 120.0, bounds: starBounds, settings: wakeColSettings)
+        }
+        // With idle restitution 0.25, equal-mass head-on gives 0.625 * 220 = 137.5 pt/s; excited bounce should exceed 165 pt/s.
+        check(struckBody.excitement > 0.3 && struckSpeedAfterImpact > 165.0
+              && wakeColWorld.body(id: "wcB")!.excitement == 0.0,
+              "collision wakes struck satellite with lively restitution then settles (excite=\(String(format: "%.2f", struckBody.excitement)), vB=\(String(format: "%.1f", struckSpeedAfterImpact))pt/s)")
+
+        // 7d. Shaking a primary star wakes satellites in its own system without disturbing isolated systems.
+        var shakeWorld = StarPhysicsWorld(
+            bodies: [
+                StarBody(id: "s1_core", systemID: "sys1", position: CGPoint(x: 300, y: 400), mass: 300, rawMass: 300, targetOrbitRadius: 0, isPrimary: true, radius: 36, celestialType: .mainSequenceStar),
+                StarBody(id: "s1_sat", systemID: "sys1", position: CGPoint(x: 450, y: 400), mass: 2, rawMass: 2, targetOrbitRadius: 150, isPrimary: false, radius: 22, celestialType: .rockyPlanet),
+                StarBody(id: "s2_core", systemID: "sys2", position: CGPoint(x: 900, y: 400), mass: 300, rawMass: 300, targetOrbitRadius: 0, isPrimary: true, radius: 36, celestialType: .mainSequenceStar),
+                StarBody(id: "s2_sat", systemID: "sys2", position: CGPoint(x: 1050, y: 400), mass: 2, rawMass: 2, targetOrbitRadius: 150, isPrimary: false, radius: 22, celestialType: .rockyPlanet)
+            ],
+            systems: [
+                StarSystemRegion(id: "sys1", title: "One", center: CGPoint(x: 300, y: 400), radiusX: 240, radiusY: 240, accentHex: "#FFD166"),
+                StarSystemRegion(id: "sys2", title: "Two", center: CGPoint(x: 900, y: 400), radiusX: 240, radiusY: 240, accentHex: "#4DA6FF")
+            ]
+        )
+        shakeWorld.beginDrag(id: "s1_core", at: CGPoint(x: 300, y: 400), time: 0.0)
+        shakeWorld.drag(id: "s1_core", to: CGPoint(x: 330, y: 410), time: 0.02)
+        shakeWorld.drag(id: "s1_core", to: CGPoint(x: 365, y: 420), time: 0.04)
+        let ownSatExcite = shakeWorld.body(id: "s1_sat")!.excitement
+        let otherSatExcite = shakeWorld.body(id: "s2_sat")!.excitement
+        let otherCoreExcite = shakeWorld.body(id: "s2_core")!.excitement
+        check(ownSatExcite > 0.3 && otherSatExcite == 0.0 && otherCoreExcite == 0.0,
+              "shaking a primary star wakes only its own system (own=\(String(format: "%.2f", ownSatExcite)), other=\(String(format: "%.2f", otherSatExcite)))")
+
+        // 7e. Roche limit disruption spawns lightweight explosion particles only (no heavy VFX), then re-accretes cleanly.
+        let rocheBounds = CGRect(x: 0, y: 0, width: 1200, height: 800)
+        var rocheWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "bh", position: CGPoint(x: 600, y: 400), mass: 400, rawMass: 400, isPrimary: true, radius: 42, celestialType: .blackHole),
+            StarBody(id: "comet", position: CGPoint(x: 705, y: 400), velocity: CGVector(dx: -120, dy: 80), mass: 1, rawMass: 1, targetOrbitRadius: 210, isPrimary: false, radius: 22, celestialType: .comet, excitement: 1.0)
+        ])
+        var rocheSettings = StarSettings.default
+        rocheSettings.tidalCircularization = 1.0
+        var didDisrupt = false
+        var peakDebrisCount = 0
+        var anyHeavyVFX = false
+        for _ in 0..<180 { // first 1.5 s
+            rocheWorld.step(dt: 1.0 / 120.0, bounds: rocheBounds, settings: rocheSettings)
+            if let c = rocheWorld.body(id: "comet"), c.isDisrupted {
+                didDisrupt = true
+            }
+            peakDebrisCount = max(peakDebrisCount, rocheWorld.debris.filter { $0.parentID == "comet" }.count)
+            if !rocheWorld.shockwaves.isEmpty
+                || !rocheWorld.plasmaBridges.isEmpty
+                || !rocheWorld.plasmaClouds.isEmpty
+                || !rocheWorld.jets.isEmpty {
+                anyHeavyVFX = true
+            }
+        }
+        // Step another 3.0 s (total 4.5 s > 2.4 s stream + 1.1 s accretion).
+        for _ in 0..<360 {
+            rocheWorld.step(dt: 1.0 / 120.0, bounds: rocheBounds, settings: rocheSettings)
+        }
+        let reformedComet = rocheWorld.body(id: "comet")!
+        let remainingShards = rocheWorld.debris.filter { $0.parentID == "comet" }.count
+        check(didDisrupt && peakDebrisCount >= 18 && !anyHeavyVFX
+              && rocheWorld.shockwaves.isEmpty && rocheWorld.plasmaBridges.isEmpty
+              && rocheWorld.plasmaClouds.isEmpty && rocheWorld.jets.isEmpty
+              && !reformedComet.isDisrupted && remainingShards == 0,
+              "Roche limit disruption spawns explosion particles only (no shockwave/bridge/cloud/jet) and re-accretes cleanly (shards=\(peakDebrisCount))")
+
+        // 7f. High-energy impact shatter & explosion particles under tidal=1.0, then re-accretion.
+        var shatterWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "shSun", position: CGPoint(x: 600, y: 120), mass: 300, rawMass: 300, isPrimary: true, radius: 34, celestialType: .mainSequenceStar),
+            StarBody(id: "shA", position: CGPoint(x: 500, y: 450), velocity: CGVector(dx: 420, dy: 0), mass: 10, rawMass: 10, targetOrbitRadius: 340, radius: 24, celestialType: .gasGiant, excitement: 1.0),
+            StarBody(id: "shB", position: CGPoint(x: 546, y: 450), velocity: CGVector(dx: -80, dy: 0), mass: 2, rawMass: 2, targetOrbitRadius: 340, radius: 22, celestialType: .rockyPlanet, excitement: 0.2)
+        ])
+        shatterWorld.step(dt: 1.0 / 120.0, bounds: rocheBounds, settings: rocheSettings)
+        let shBDisrupted = shatterWorld.body(id: "shB")!.isDisrupted
+        let shHasSparks = shatterWorld.debris.contains { $0.parentID.isEmpty }
+        let shHasShards = shatterWorld.debris.filter { $0.parentID == "shB" }.count >= 18
+        let shNoHeavyVFX = shatterWorld.shockwaves.isEmpty && shatterWorld.plasmaClouds.isEmpty
+        for _ in 0..<540 { // 4.5 s to finish 2.4 s stream + 1.1 s accretion
+            shatterWorld.step(dt: 1.0 / 120.0, bounds: rocheBounds, settings: rocheSettings)
+        }
+        check(shBDisrupted && shHasSparks && shHasShards && shNoHeavyVFX
+              && !shatterWorld.body(id: "shB")!.isDisrupted,
+              "high-energy collision shatters lighter satellite into explosion particles only and reforms cleanly")
+
+        // 7g. Calm idle 12-body binary system never triggers tidal stretching, disruption, or debris.
+        var calmCheckWorld = StarPhysicsWorld(
+            bodies: denseSpecs.map { s in
+                StarBody(id: s.id, position: CGPoint(x: denseBounds.midX, y: denseBounds.midY), mass: s.mass, rawMass: s.mass, radius: s.radius, celestialType: s.type)
+            }
+        )
+        calmCheckWorld.arrangeInStableOrbits(bounds: denseBounds, gravityScale: 1.0, spacingScale: 1.1, enforceHierarchy: true)
+        var maxIdleStress: CGFloat = 0
+        var maxIdleDamage: CGFloat = 0
+        var anyIdleDisrupted = false
+        for _ in 0..<600 { // 5.0 s idle
+            calmCheckWorld.step(dt: 1.0 / 120.0, bounds: denseBounds, settings: denseSettings)
+            for b in calmCheckWorld.bodies {
+                maxIdleStress = max(maxIdleStress, b.tidalStress)
+                maxIdleDamage = max(maxIdleDamage, b.tidalDamage)
+                if b.isDisrupted { anyIdleDisrupted = true }
+            }
+        }
+        check(maxIdleStress == 0 && maxIdleDamage == 0 && !anyIdleDisrupted && calmCheckWorld.debris.isEmpty
+              && calmCheckWorld.plasmaBridges.isEmpty && calmCheckWorld.jets.isEmpty && calmCheckWorld.plasmaClouds.isEmpty,
+              "calm idle 12-body binary system stays completely intact with zero tidal stress/debris/phenomena")
+
+        // 7h. Dynamic comet tail overlay is disabled so Star Mode renders explosion particles only.
+        var cometWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "cSun", position: CGPoint(x: 600, y: 400), mass: 300, rawMass: 300, isPrimary: true, radius: 36, celestialType: .mainSequenceStar),
+            StarBody(id: "cNear", position: CGPoint(x: 740, y: 400), velocity: CGVector(dx: 0, dy: 140), mass: 0.6, rawMass: 0.6, targetOrbitRadius: 140, radius: 20, celestialType: .comet)
+        ])
+        cometWorld.step(dt: 1.0 / 120.0, bounds: rocheBounds, settings: rocheSettings)
+        check(cometWorld.cometTails.isEmpty,
+              "dynamic comet tail VFX stay empty in lightweight particle-only Star Mode")
 
         // 8. Procedural CelestialRenderer produces valid premultiplied RGBA8 sprites for all 13 body types.
         var allSpritesValid = true
@@ -2552,6 +3133,109 @@ struct PlannerTests {
         }
         check(allSpritesValid,
               "CelestialRenderer synthesizes valid non-empty premultiplied RGBA8 CGImages for all 13 celestial types")
+
+        // 8b. Procedural CelestialVFXRenderer produces valid premultiplied RGBA8 sprites for all 5 VFX types.
+        var allVFXValid = true
+        for kind in CelestialVFXRenderer.VFXKind.allCases {
+            let rendered = CelestialVFXRenderer.renderBuffer(kind: kind, accentHex: "#7CE8FF")
+            guard rendered.bytes.count == rendered.width * rendered.height * 4 else { allVFXValid = false; continue }
+            var nonEmpty = false
+            var idx = 0
+            while idx < rendered.bytes.count {
+                let r = rendered.bytes[idx], g = rendered.bytes[idx + 1], b = rendered.bytes[idx + 2], a = rendered.bytes[idx + 3]
+                if r > a || g > a || b > a { allVFXValid = false }
+                if a > 20 { nonEmpty = true }
+                idx += 4
+            }
+            if !nonEmpty || CelestialVFXRenderer.image(kind: kind, accentHex: "#7CE8FF") == nil {
+                allVFXValid = false
+            }
+        }
+        check(allVFXValid,
+              "CelestialVFXRenderer synthesizes valid non-empty premultiplied RGBA8 CGImages for all 5 VFX sprite kinds")
+
+        // 8c. StarSettings.collisionExplosionsEnabled defaults to true, round-trips false, and gates/clears explosions cleanly.
+        var noBoomSettings = StarSettings.default
+        check(noBoomSettings.collisionExplosionsEnabled == true,
+              "StarSettings.collisionExplosionsEnabled defaults to true")
+        noBoomSettings.collisionExplosionsEnabled = false
+        let encodedNoBoom = try! JSONEncoder().encode(noBoomSettings)
+        let decodedNoBoom = try! JSONDecoder().decode(StarSettings.self, from: encodedNoBoom).clamped
+        let decodedLegacyNoBoom = try! JSONDecoder().decode(StarSettings.self, from: legacyStarJSON)
+        check(decodedNoBoom.collisionExplosionsEnabled == false && decodedLegacyNoBoom.collisionExplosionsEnabled == true,
+              "StarSettings.collisionExplosionsEnabled round-trips false and defaults to true on legacy JSON")
+
+        var noBoomImpactWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "nbSun", position: CGPoint(x: 600, y: 120), mass: 300, rawMass: 300, isPrimary: true, radius: 34, celestialType: .mainSequenceStar),
+            StarBody(id: "nbA", position: CGPoint(x: 500, y: 450), velocity: CGVector(dx: 420, dy: 0), mass: 10, rawMass: 10, targetOrbitRadius: 340, radius: 24, celestialType: .gasGiant, excitement: 1.0),
+            StarBody(id: "nbB", position: CGPoint(x: 546, y: 450), velocity: CGVector(dx: -80, dy: 0), mass: 2, rawMass: 2, targetOrbitRadius: 340, radius: 22, celestialType: .rockyPlanet, excitement: 0.2)
+        ])
+        noBoomImpactWorld.step(dt: 1.0 / 120.0, bounds: rocheBounds, settings: noBoomSettings)
+        check(!noBoomImpactWorld.body(id: "nbB")!.isDisrupted
+              && noBoomImpactWorld.body(id: "nbB")!.velocity.dx > 0
+              && noBoomImpactWorld.debris.isEmpty
+              && noBoomImpactWorld.shockwaves.isEmpty
+              && noBoomImpactWorld.plasmaClouds.isEmpty,
+              "high-speed collision bounces elastically with zero explosions/debris when collisionExplosionsEnabled is false")
+
+        var noBoomRocheWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "nbrBH", position: CGPoint(x: 600, y: 400), mass: 400, rawMass: 400, isPrimary: true, radius: 42, celestialType: .blackHole),
+            StarBody(id: "nbrComet", position: CGPoint(x: 705, y: 400), velocity: CGVector(dx: -120, dy: 80), mass: 1, rawMass: 1, targetOrbitRadius: 210, isPrimary: false, radius: 22, celestialType: .comet, excitement: 1.0)
+        ])
+        for _ in 0..<180 {
+            noBoomRocheWorld.step(dt: 1.0 / 120.0, bounds: rocheBounds, settings: noBoomSettings)
+        }
+        check(!noBoomRocheWorld.body(id: "nbrComet")!.isDisrupted
+              && noBoomRocheWorld.plasmaBridges.isEmpty
+              && noBoomRocheWorld.jets.isEmpty
+              && noBoomRocheWorld.debris.isEmpty
+              && noBoomRocheWorld.shockwaves.isEmpty
+              && noBoomRocheWorld.plasmaClouds.isEmpty,
+              "close Roche pass produces zero tidal disruption, bridges, jets, or debris when collisionExplosionsEnabled is false")
+
+        var toggleOffWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "toSun", position: CGPoint(x: 600, y: 120), mass: 300, rawMass: 300, isPrimary: true, radius: 34, celestialType: .mainSequenceStar),
+            StarBody(id: "toA", position: CGPoint(x: 500, y: 450), velocity: CGVector(dx: 420, dy: 0), mass: 10, rawMass: 10, targetOrbitRadius: 340, radius: 24, celestialType: .gasGiant, excitement: 1.0),
+            StarBody(id: "toB", position: CGPoint(x: 546, y: 450), velocity: CGVector(dx: -80, dy: 0), mass: 2, rawMass: 2, targetOrbitRadius: 340, radius: 22, celestialType: .rockyPlanet, excitement: 0.2)
+        ])
+        toggleOffWorld.step(dt: 1.0 / 120.0, bounds: rocheBounds, settings: rocheSettings)
+        let sparksAreDust = toggleOffWorld.debris.filter { $0.parentID.isEmpty }.allSatisfy(\.isDust)
+        let hadMidDisruption = toggleOffWorld.body(id: "toB")!.isDisrupted && !toggleOffWorld.debris.isEmpty
+        toggleOffWorld.step(dt: 1.0 / 120.0, bounds: rocheBounds, settings: noBoomSettings)
+        check(sparksAreDust
+              && hadMidDisruption
+              && !toggleOffWorld.body(id: "toB")!.isDisrupted
+              && toggleOffWorld.debris.isEmpty
+              && toggleOffWorld.shockwaves.isEmpty
+              && toggleOffWorld.plasmaClouds.isEmpty
+              && toggleOffWorld.plasmaBridges.isEmpty
+              && toggleOffWorld.jets.isEmpty,
+              "transient collision sparks are marked isDust and disabling collisionExplosionsEnabled clears active disruptions immediately")
+
+        // 8d. Repeated high-speed impacts cap transient sparks at StarPhysicsTuning.maxTransientSparks.
+        var capWorld = StarPhysicsWorld(bodies: [
+            StarBody(id: "capSun", position: CGPoint(x: 600, y: 120), mass: 300, rawMass: 300, isPrimary: true, radius: 34, celestialType: .mainSequenceStar),
+            StarBody(id: "capA", position: CGPoint(x: 500, y: 450), velocity: CGVector(dx: 260, dy: 0), mass: 10, rawMass: 10, targetOrbitRadius: 340, radius: 24, celestialType: .gasGiant, excitement: 0.8),
+            StarBody(id: "capB", position: CGPoint(x: 546, y: 450), velocity: CGVector(dx: -260, dy: 0), mass: 10, rawMass: 10, targetOrbitRadius: 340, radius: 24, celestialType: .gasGiant, excitement: 0.8)
+        ])
+        for k in 0..<20 {
+            if let idxA = capWorld.bodies.firstIndex(where: { $0.id == "capA" }),
+               let idxB = capWorld.bodies.firstIndex(where: { $0.id == "capB" }) {
+                var a = capWorld.bodies[idxA]
+                var b = capWorld.bodies[idxB]
+                a.position = CGPoint(x: 500, y: 450)
+                a.velocity = CGVector(dx: 240 + CGFloat(k % 3) * 10, dy: 0)
+                b.position = CGPoint(x: 546, y: 450)
+                b.velocity = CGVector(dx: -240, dy: 0)
+                capWorld.upsert(a)
+                capWorld.upsert(b)
+            }
+            capWorld.step(dt: 1.0 / 120.0, bounds: rocheBounds, settings: rocheSettings)
+        }
+        let transientCount = capWorld.debris.filter { $0.parentID.isEmpty }.count
+        check(transientCount > 0 && transientCount <= StarPhysicsTuning.maxTransientSparks
+              && capWorld.shockwaves.isEmpty,
+              "transient explosion particles (\(transientCount)/\(StarPhysicsTuning.maxTransientSparks)) respect cap and emit zero shockwaves")
 
         print("\n\(passed)/\(passed + failed) checks passed")
         if failed > 0 { exit(1) }

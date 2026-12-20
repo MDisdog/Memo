@@ -28,24 +28,21 @@ final class StickyDesktopController: NSObject, ObservableObject {
     private var cardFrames: [String: CGRect] = [:]
 
     private var activeDragID: String?
-    private var dragStartFrame: CGRect = .zero
+    private var dragStartPanelOrigin: CGPoint = .zero
+    private var dragStartCardFrame: CGRect = .zero
     private var dragStartMouseLocation: CGPoint = .zero
-    private var dragBounds: CGRect = .zero
-    private var dragOtherFrames: [CGRect] = []
-    private var dragSnapEnabled: Bool = true
-    private var dragIsCollapsed: Bool = false
-    private var dragCurrentSnapOffset: CGSize = .zero
-    private var dragActiveSnapX: CGFloat?
-    private var dragActiveSnapY: CGFloat?
+    private var lastAppliedDragCursor: CGPoint?
+    private var settlingIDs: Set<String> = []
 
     private var activeResizeID: String?
+    private var activeResizeEdge: StickyResizeEdge = .bottomRight
     private var resizeStartFrame: CGRect = .zero
     private var resizeStartMouseLocation: CGPoint = .zero
     private var resizeBounds: CGRect = .zero
+    private var lastAppliedResizeCursor: CGPoint?
 
     private var interactionDisplayLink: CADisplayLink?
     private var interactionFallbackTimer: Timer?
-    private var lastInteractionTickTime: TimeInterval?
 
     private var cancellables: Set<AnyCancellable> = []
     private var isRunning = false
@@ -132,6 +129,14 @@ final class StickyDesktopController: NSObject, ObservableObject {
         return CGRect(x: 0, y: 0, width: 1440, height: 900)
     }
 
+    private func screenBounds(for cardFrame: CGRect) -> CGRect {
+        StickyLayoutGeometry.resolvedScreenBounds(
+            for: cardFrame,
+            screenFrames: NSScreen.screens.map { ($0.frame, $0.visibleFrame) },
+            fallback: desktopBounds
+        )
+    }
+
     private func windowLevel(for appearance: StickyResolvedAppearance) -> NSWindow.Level {
         if appearance.floatAboveWindows {
             return .floating
@@ -173,9 +178,9 @@ final class StickyDesktopController: NSObject, ObservableObject {
             )
 
             if let panel = panels[entry.id], let vm = viewModels[entry.id] {
-                vm.entry = entry
-                vm.settings = settings
-                vm.noteState = noteState
+                if vm.entry != entry { vm.entry = entry }
+                if vm.settings != settings { vm.settings = settings }
+                if vm.noteState != noteState { vm.noteState = noteState }
                 if !vm.isEditingNotes && vm.draftNotes != entry.notes {
                     vm.draftNotes = entry.notes
                 }
@@ -185,7 +190,7 @@ final class StickyDesktopController: NSObject, ObservableObject {
                     panel.level = desiredLevel
                 }
 
-                if activeDragID != entry.id && activeResizeID != entry.id {
+                if activeDragID != entry.id && activeResizeID != entry.id && !settlingIDs.contains(entry.id) {
                     let resolvedFrame = resolvedCardFrame(
                         for: entry.id,
                         index: index,
@@ -246,24 +251,27 @@ final class StickyDesktopController: NSObject, ObservableObject {
             // Keep top edge anchored if height tracks global default or collapsed state
             if let current = cardFrames[id], abs(current.height - height) > 0.5 {
                 let anchoredY = current.maxY - height
+                let candidate = CGRect(x: CGFloat(ox), y: anchoredY, width: width, height: height)
                 return StickyLayoutGeometry.clampedFrame(
-                    CGRect(x: CGFloat(ox), y: anchoredY, width: width, height: height),
-                    in: bounds,
+                    candidate,
+                    in: screenBounds(for: candidate),
                     isCollapsed: noteState.isCollapsed
                 )
             }
+            let candidate = CGRect(x: CGFloat(ox), y: CGFloat(oy), width: width, height: height)
             return StickyLayoutGeometry.clampedFrame(
-                CGRect(x: CGFloat(ox), y: CGFloat(oy), width: width, height: height),
-                in: bounds,
+                candidate,
+                in: screenBounds(for: candidate),
                 isCollapsed: noteState.isCollapsed
             )
         }
 
         if let current = cardFrames[id] {
             let anchoredY = current.maxY - height
+            let candidate = CGRect(x: current.origin.x, y: anchoredY, width: width, height: height)
             return StickyLayoutGeometry.clampedFrame(
-                CGRect(x: current.origin.x, y: anchoredY, width: width, height: height),
-                in: bounds,
+                candidate,
+                in: screenBounds(for: candidate),
                 isCollapsed: noteState.isCollapsed
             )
         }
@@ -309,6 +317,7 @@ final class StickyDesktopController: NSObject, ObservableObject {
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = false
+        panel.isMovable = false
         panel.isMovableByWindowBackground = false
         panel.hidesOnDeactivate = false
         panel.level = windowLevel(for: appearance)
@@ -318,6 +327,7 @@ final class StickyDesktopController: NSObject, ObservableObject {
         panel.isRestorable = false
 
         let hostingView = NSHostingView(rootView: StickyNoteHostView(viewModel: vm))
+        hostingView.sizingOptions = []
         hostingView.wantsLayer = true
         hostingView.layer?.backgroundColor = NSColor.clear.cgColor
         panel.contentView = hostingView
@@ -331,17 +341,20 @@ final class StickyDesktopController: NSObject, ObservableObject {
     }
 
     private func wireCallbacks(for entryID: String, viewModel vm: StickyNoteViewModel) {
-        vm.onDragStart = { [weak self] in
-            self?.beginDrag(id: entryID)
+        vm.onDragStart = { [weak self] cursor in
+            self?.beginDrag(id: entryID, startCursor: cursor)
         }
-        vm.onDragDelta = { [weak self] delta in
-            self?.updateDrag(id: entryID, delta: delta)
+        vm.onDragMove = { [weak self] cursor in
+            self?.updateDrag(id: entryID, cursor: cursor)
         }
-        vm.onDragEnd = { [weak self] in
-            self?.endDrag(id: entryID)
+        vm.onDragEnd = { [weak self] cursor in
+            self?.endDrag(id: entryID, endCursor: cursor)
         }
-        vm.onResizeStart = { [weak self] in
-            self?.beginResize(id: entryID)
+        vm.onBringToFront = { [weak self] in
+            self?.panels[entryID]?.orderFront(nil)
+        }
+        vm.onResizeStart = { [weak self] edge in
+            self?.beginResize(id: entryID, edge: edge)
         }
         vm.onResizeDelta = { [weak self] delta in
             self?.updateResize(id: entryID, delta: delta)
@@ -385,11 +398,25 @@ final class StickyDesktopController: NSObject, ObservableObject {
 
     private func removeSticky(id: String) {
         flushPendingEdit(for: id)
-        if activeDragID == id { activeDragID = nil }
-        if activeResizeID == id { activeResizeID = nil }
-        if activeDragID == nil && activeResizeID == nil {
-            stopInteractionLoop()
+        if activeDragID == id {
+            if let panel = panels[id] {
+                panel.enableCursorRects()
+                panel.resetCursorRects()
+            }
+            NSCursor.pop()
+            activeDragID = nil
+            lastAppliedDragCursor = nil
+            if activeResizeID == nil {
+                stopInteractionLoop()
+            }
         }
+        if activeResizeID == id {
+            activeResizeID = nil
+            if activeDragID == nil {
+                stopInteractionLoop()
+            }
+        }
+        settlingIDs.remove(id)
         panels[id]?.orderOut(nil)
         panels[id]?.close()
         panels[id] = nil
@@ -399,6 +426,11 @@ final class StickyDesktopController: NSObject, ObservableObject {
 
     private func tearDownAllStickies() {
         stopInteractionLoop()
+        if let dragID = activeDragID {
+            panels[dragID]?.enableCursorRects()
+            panels[dragID]?.resetCursorRects()
+            NSCursor.pop()
+        }
         for id in Array(panels.keys) {
             panels[id]?.orderOut(nil)
             panels[id]?.close()
@@ -406,15 +438,16 @@ final class StickyDesktopController: NSObject, ObservableObject {
         panels.removeAll()
         viewModels.removeAll()
         cardFrames.removeAll()
+        settlingIDs.removeAll()
         activeDragID = nil
+        lastAppliedDragCursor = nil
         activeResizeID = nil
     }
 
-    // MARK: VSync Drag & Resize Loop (60–120 Hz, Zero Idle CPU)
+    // MARK: VSync Resize Loop (60–120 Hz, Zero Idle CPU)
 
     private func startInteractionLoop() {
         guard interactionDisplayLink == nil && interactionFallbackTimer == nil else { return }
-        lastInteractionTickTime = nil
 
         if let screen = panels[activeDragID ?? activeResizeID ?? ""]?.screen ?? NSScreen.main ?? NSScreen.screens.first {
             let link = screen.displayLink(target: self, selector: #selector(interactionDisplayLinkTick(_:)))
@@ -440,39 +473,26 @@ final class StickyDesktopController: NSObject, ObservableObject {
         interactionDisplayLink = nil
         interactionFallbackTimer?.invalidate()
         interactionFallbackTimer = nil
-        lastInteractionTickTime = nil
     }
 
     @objc private func interactionDisplayLinkTick(_ link: CADisplayLink) {
-        let now = link.timestamp > 0 ? link.timestamp : CACurrentMediaTime()
-        let nominalDt: TimeInterval = (link.targetTimestamp > link.timestamp && link.timestamp > 0)
-            ? min(max(link.targetTimestamp - link.timestamp, 1.0 / 240.0), 1.0 / 30.0)
-            : (1.0 / 120.0)
-        stepInteraction(timestamp: now, nominalDt: nominalDt)
+        stepInteraction()
     }
 
     @objc private func interactionFallbackTick() {
-        stepInteraction(timestamp: CACurrentMediaTime(), nominalDt: 1.0 / 60.0)
+        stepInteraction()
     }
 
-    private func stepInteraction(timestamp: TimeInterval, nominalDt: TimeInterval) {
-        let dt: TimeInterval
-        if let last = lastInteractionTickTime {
-            dt = min(max(timestamp - last, 1.0 / 240.0), 1.0 / 30.0)
-        } else {
-            dt = nominalDt
-        }
-        lastInteractionTickTime = timestamp
-
+    private func stepInteraction() {
         let cursor = NSEvent.mouseLocation
 
         if let dragID = activeDragID, let panel = panels[dragID] {
-            let delta = CGSize(
-                width: cursor.x - dragStartMouseLocation.x,
-                height: cursor.y - dragStartMouseLocation.y
-            )
-            applyDragStep(id: dragID, panel: panel, delta: delta, dt: CGFloat(dt), snapImmediately: false)
+            if lastAppliedDragCursor == cursor { return }
+            lastAppliedDragCursor = cursor
+            applyDragStep(id: dragID, panel: panel, cursor: cursor)
         } else if let resizeID = activeResizeID, let panel = panels[resizeID] {
+            if lastAppliedResizeCursor == cursor { return }
+            lastAppliedResizeCursor = cursor
             let delta = CGSize(
                 width: cursor.x - resizeStartMouseLocation.x,
                 height: cursor.y - resizeStartMouseLocation.y
@@ -483,87 +503,25 @@ final class StickyDesktopController: NSObject, ObservableObject {
         }
     }
 
-    private func applyDragStep(
-        id: String,
-        panel: StickyNotePanel,
-        delta: CGSize,
-        dt: CGFloat,
-        snapImmediately: Bool
-    ) {
-        let rawProposed = CGPoint(
-            x: dragStartFrame.origin.x + delta.width,
-            y: dragStartFrame.origin.y + delta.height
-        )
-        let rawClamped = StickyLayoutGeometry.clampedFrame(
-            CGRect(origin: rawProposed, size: dragStartFrame.size),
-            in: dragBounds,
-            isCollapsed: dragIsCollapsed
-        ).origin
-
-        let targetSnapOffset: CGSize
-        let optionBypass = NSEvent.modifierFlags.contains(.option)
-        if dragSnapEnabled && !optionBypass {
-            let result = StickyLayoutGeometry.magneticSnappedOrigin(
-                proposedOrigin: rawClamped,
-                size: dragStartFrame.size,
-                bounds: dragBounds,
-                otherFrames: dragOtherFrames,
-                activeSnapX: dragActiveSnapX,
-                activeSnapY: dragActiveSnapY
-            )
-            let newSnapX = (result.snappedX != nil && result.snappedX != dragActiveSnapX)
-            let newSnapY = (result.snappedY != nil && result.snappedY != dragActiveSnapY)
-            if !snapImmediately && (newSnapX || newSnapY) {
-                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
-            }
-            dragActiveSnapX = result.snappedX
-            dragActiveSnapY = result.snappedY
-            targetSnapOffset = CGSize(
-                width: result.origin.x - rawClamped.x,
-                height: result.origin.y - rawClamped.y
-            )
-        } else {
-            dragActiveSnapX = nil
-            dragActiveSnapY = nil
-            targetSnapOffset = .zero
-        }
-
-        if snapImmediately {
-            dragCurrentSnapOffset = targetSnapOffset
-        } else {
-            let ease = 1.0 - exp(-28.0 * min(max(dt, 0.001), 1.0 / 20.0))
-            dragCurrentSnapOffset.width += (targetSnapOffset.width - dragCurrentSnapOffset.width) * ease
-            dragCurrentSnapOffset.height += (targetSnapOffset.height - dragCurrentSnapOffset.height) * ease
-            if abs(targetSnapOffset.width - dragCurrentSnapOffset.width) < 0.05 {
-                dragCurrentSnapOffset.width = targetSnapOffset.width
-            }
-            if abs(targetSnapOffset.height - dragCurrentSnapOffset.height) < 0.05 {
-                dragCurrentSnapOffset.height = targetSnapOffset.height
-            }
-        }
-
-        let easedOrigin = CGPoint(
-            x: rawClamped.x + dragCurrentSnapOffset.width,
-            y: rawClamped.y + dragCurrentSnapOffset.height
-        )
-        let clamped = StickyLayoutGeometry.clampedFrame(
-            CGRect(origin: easedOrigin, size: dragStartFrame.size),
-            in: dragBounds,
-            isCollapsed: dragIsCollapsed
-        )
-        cardFrames[id] = clamped
-
-        let scale = max(panel.backingScaleFactor, 1.0)
+    private func applyDragStep(id: String, panel: StickyNotePanel, cursor: CGPoint) {
         let inset = StickyLayoutGeometry.shadowInset
-        let targetOrigin = CGPoint(
-            x: round((clamped.origin.x - inset) * scale) / scale,
-            y: round((clamped.origin.y - inset) * scale) / scale
+        let rawX = dragStartPanelOrigin.x + (cursor.x - dragStartMouseLocation.x)
+        let rawY = dragStartPanelOrigin.y + (cursor.y - dragStartMouseLocation.y)
+        let scale = max(panel.backingScaleFactor, 1.0)
+        let alignedOrigin = CGPoint(
+            x: round(rawX * scale) / scale,
+            y: round(rawY * scale) / scale
         )
-        if abs(panel.frame.origin.x - targetOrigin.x) > 0.01
-            || abs(panel.frame.origin.y - targetOrigin.y) > 0.01 {
+        cardFrames[id] = CGRect(
+            x: alignedOrigin.x + inset,
+            y: alignedOrigin.y + inset,
+            width: dragStartCardFrame.width,
+            height: dragStartCardFrame.height
+        )
+        if panel.frame.origin != alignedOrigin {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            panel.setFrameOrigin(targetOrigin)
+            panel.setFrameOrigin(alignedOrigin)
             CATransaction.commit()
         }
     }
@@ -572,86 +530,171 @@ final class StickyDesktopController: NSObject, ObservableObject {
         let newFrame = StickyLayoutGeometry.resizedFrame(
             from: resizeStartFrame,
             screenDelta: delta,
+            edge: activeResizeEdge,
             bounds: resizeBounds
         )
-        cardFrames[id] = newFrame
         let scale = max(panel.backingScaleFactor, 1.0)
-        let rawPanelFrame = panelFrame(forCardFrame: newFrame)
+        let inset = StickyLayoutGeometry.shadowInset
+        let alignedW = round((newFrame.width + inset * 2) * scale) / scale
+        let alignedH = round((newFrame.height + inset * 2) * scale) / scale
+        let anchorMaxY = round((resizeStartFrame.maxY + inset) * scale) / scale
+        let alignedY = anchorMaxY - alignedH
+        let alignedX: CGFloat
+        if activeResizeEdge == .left || activeResizeEdge == .bottomLeft {
+            let anchorMaxX = round((resizeStartFrame.maxX + inset) * scale) / scale
+            alignedX = anchorMaxX - alignedW
+        } else {
+            alignedX = round((resizeStartFrame.minX - inset) * scale) / scale
+        }
         let alignedPanelFrame = CGRect(
-            x: round(rawPanelFrame.origin.x * scale) / scale,
-            y: round(rawPanelFrame.origin.y * scale) / scale,
-            width: round(rawPanelFrame.size.width * scale) / scale,
-            height: round(rawPanelFrame.size.height * scale) / scale
+            x: alignedX,
+            y: alignedY,
+            width: alignedW,
+            height: alignedH
+        )
+        cardFrames[id] = CGRect(
+            x: alignedX + inset,
+            y: alignedY + inset,
+            width: alignedW - inset * 2,
+            height: alignedH - inset * 2
         )
         if panel.frame != alignedPanelFrame {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
-            panel.setFrame(alignedPanelFrame, display: false)
+            panel.setFrame(alignedPanelFrame, display: true)
             CATransaction.commit()
         }
     }
 
     // MARK: Drag, Resize & Collapse
 
-    private func beginDrag(id: String) {
-        guard let current = cardFrames[id] else { return }
+    private func beginDrag(id: String, startCursor: CGPoint) {
+        guard activeDragID == nil,
+              activeResizeID == nil,
+              let panel = panels[id],
+              let startCard = cardFrames[id] else { return }
         let noteState = stickyStateStore.state(for: id)
         guard !noteState.isLocked else { return }
+
+        if settlingIDs.remove(id) != nil {
+            NSAnimationContext.runAnimationGroup { context in
+                context.duration = 0
+                panel.animator().setFrameOrigin(panel.frame.origin)
+            }
+        }
+
+        let inset = StickyLayoutGeometry.shadowInset
         activeDragID = id
-        dragStartFrame = current
-        dragStartMouseLocation = NSEvent.mouseLocation
-        dragBounds = desktopBounds
-        dragOtherFrames = cardFrames.compactMap { $0.key == id ? nil : $0.value }
-        dragSnapEnabled = settingsStore.settings.sticky.snapToEdgesEnabled
-        dragIsCollapsed = noteState.isCollapsed
-        dragCurrentSnapOffset = .zero
-        dragActiveSnapX = nil
-        dragActiveSnapY = nil
+        dragStartPanelOrigin = panel.frame.origin
+        dragStartCardFrame = CGRect(
+            x: panel.frame.origin.x + inset,
+            y: panel.frame.origin.y + inset,
+            width: startCard.width,
+            height: startCard.height
+        )
+        dragStartMouseLocation = startCursor
+        lastAppliedDragCursor = startCursor
+
         viewModels[id]?.isInteracting = true
-        panels[id]?.orderFront(nil)
+        panel.orderFront(nil)
+        panel.disableCursorRects()
+        NSCursor.closedHand.push()
         startInteractionLoop()
     }
 
-    private func updateDrag(id: String, delta: CGSize) {
+    private func updateDrag(id: String, cursor: CGPoint) {
         guard activeDragID == id, let panel = panels[id] else { return }
-        // VSync loop owns panel positioning to avoid unthrottled WindowServer IPC storms;
-        // fall back only if no display link / timer is active.
         if interactionDisplayLink == nil && interactionFallbackTimer == nil {
-            applyDragStep(id: id, panel: panel, delta: delta, dt: 1.0 / 60.0, snapImmediately: false)
+            applyDragStep(id: id, panel: panel, cursor: cursor)
         }
     }
 
-    private func endDrag(id: String) {
+    private func endDrag(id: String, endCursor: CGPoint) {
         guard activeDragID == id else { return }
-        if let panel = panels[id] {
-            let cursor = NSEvent.mouseLocation
-            let delta = CGSize(
-                width: cursor.x - dragStartMouseLocation.x,
-                height: cursor.y - dragStartMouseLocation.y
-            )
-            applyDragStep(id: id, panel: panel, delta: delta, dt: 1.0 / 60.0, snapImmediately: true)
-        }
-        activeDragID = nil
-        dragCurrentSnapOffset = .zero
-        dragActiveSnapX = nil
-        dragActiveSnapY = nil
-        if activeResizeID == nil {
+        let capturedPanel = panels[id]
+        let capturedStartCard = dragStartCardFrame
+
+        defer {
             stopInteractionLoop()
+            NSCursor.pop()
+            if let capturedPanel {
+                capturedPanel.enableCursorRects()
+                capturedPanel.resetCursorRects()
+            }
+            activeDragID = nil
+            lastAppliedDragCursor = nil
+            viewModels[id]?.isInteracting = false
         }
-        viewModels[id]?.isInteracting = false
-        if let finalFrame = cardFrames[id] {
-            stickyStateStore.setFrame(finalFrame, for: id)
+
+        guard let panel = capturedPanel else { return }
+        applyDragStep(id: id, panel: panel, cursor: endCursor)
+
+        let inset = StickyLayoutGeometry.shadowInset
+        let noteState = stickyStateStore.state(for: id)
+        let droppedCardFrame = CGRect(
+            x: panel.frame.origin.x + inset,
+            y: panel.frame.origin.y + inset,
+            width: capturedStartCard.width,
+            height: capturedStartCard.height
+        )
+        let targetBounds = screenBounds(for: droppedCardFrame)
+        let otherFrames = cardFrames.compactMap { $0.key == id ? nil : $0.value }
+        let settled = StickyLayoutGeometry.settledDropFrame(
+            droppedFrame: droppedCardFrame,
+            startFrame: capturedStartCard,
+            bounds: targetBounds,
+            otherFrames: otherFrames,
+            isCollapsed: noteState.isCollapsed,
+            snapEnabled: settingsStore.settings.sticky.snapToEdgesEnabled,
+            optionBypass: NSEvent.modifierFlags.contains(.option),
+            snapThreshold: 8.0,
+            neighborProximity: 72.0
+        )
+        guard settled.didMove else { return }
+
+        let scale = max(panel.backingScaleFactor, 1.0)
+        let alignedPanelOrigin = CGPoint(
+            x: round((settled.frame.origin.x - inset) * scale) / scale,
+            y: round((settled.frame.origin.y - inset) * scale) / scale
+        )
+        let alignedCardFrame = CGRect(
+            x: alignedPanelOrigin.x + inset,
+            y: alignedPanelOrigin.y + inset,
+            width: settled.frame.width,
+            height: settled.frame.height
+        )
+        cardFrames[id] = alignedCardFrame
+
+        if settled.didSnap {
+            NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         }
+
+        if hypot(panel.frame.origin.x - alignedPanelOrigin.x, panel.frame.origin.y - alignedPanelOrigin.y) > 0.5 {
+            settlingIDs.insert(id)
+            NSAnimationContext.runAnimationGroup({ context in
+                context.duration = 0.12
+                context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+                panel.animator().setFrameOrigin(alignedPanelOrigin)
+            }, completionHandler: { [weak self] in
+                Task { @MainActor in
+                    self?.settlingIDs.remove(id)
+                }
+            })
+        }
+
+        stickyStateStore.setFrame(alignedCardFrame, for: id)
     }
 
-    private func beginResize(id: String) {
+    private func beginResize(id: String, edge: StickyResizeEdge) {
         guard let current = cardFrames[id] else { return }
         let noteState = stickyStateStore.state(for: id)
         guard !noteState.isLocked, !noteState.isCollapsed else { return }
         activeResizeID = id
+        activeResizeEdge = edge
         resizeStartFrame = current
         resizeStartMouseLocation = NSEvent.mouseLocation
-        resizeBounds = desktopBounds
+        resizeBounds = screenBounds(for: current)
+        lastAppliedResizeCursor = nil
         viewModels[id]?.isInteracting = true
         panels[id]?.orderFront(nil)
         startInteractionLoop()
@@ -675,9 +718,8 @@ final class StickyDesktopController: NSObject, ObservableObject {
             applyResizeStep(id: id, panel: panel, delta: delta)
         }
         activeResizeID = nil
-        if activeDragID == nil {
-            stopInteractionLoop()
-        }
+        lastAppliedResizeCursor = nil
+        stopInteractionLoop()
         viewModels[id]?.isInteracting = false
         if let finalFrame = cardFrames[id] {
             stickyStateStore.setFrame(finalFrame, for: id)

@@ -785,3 +785,346 @@ enum CelestialRenderer {
         return out
     }
 }
+
+// MARK: - Procedural VFX Sprite Renderer (FBM Nebula, Shock Shell, Optical Flare, Plasma Beam, Dust Fan)
+
+enum CelestialVFXRenderer {
+    enum VFXKind: String, CaseIterable, Hashable {
+        case nebulaBlast
+        case shockShell
+        case opticalFlare
+        case plasmaBeam
+        case dustFan
+    }
+
+    private final class ImageCacheBox: @unchecked Sendable {
+        let cache: NSCache<NSString, CGImage> = {
+            let c = NSCache<NSString, CGImage>()
+            c.countLimit = 128
+            return c
+        }()
+    }
+
+    private final class InFlightBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var keys: Set<String> = []
+
+        func begin(_ key: String) -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return keys.insert(key).inserted
+        }
+
+        func end(_ key: String) {
+            lock.lock()
+            keys.remove(key)
+            lock.unlock()
+        }
+    }
+
+    private static let cacheBox = ImageCacheBox()
+    private static let inFlightBox = InFlightBox()
+    private static let srgbColorSpace = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+
+    /// Non-blocking cache lookup. On miss, dispatches async background synthesis on `.utility` QoS
+    /// and returns `nil` immediately so the main thread never stalls on procedural FBM generation.
+    static func cachedImage(kind: VFXKind, accentHex: String) -> CGImage? {
+        let normalized = normalizeHex(accentHex)
+        let keyString = "\(kind.rawValue)|\(normalized)"
+        let key = keyString as NSString
+        if let cached = cacheBox.cache.object(forKey: key) {
+            return cached
+        }
+        if inFlightBox.begin(keyString) {
+            DispatchQueue.global(qos: .utility).async {
+                defer { inFlightBox.end(keyString) }
+                _ = Self.image(kind: kind, accentHex: normalized)
+            }
+        }
+        return nil
+    }
+
+    /// Asynchronously prewarms all VFX sprite kinds for the given accent colors on a background queue.
+    static func prewarm(accentHexes: [String]) {
+        var unique: [String] = []
+        var seen: Set<String> = []
+        for raw in ["#FFFFFF", "#7CE8FF", "#FFE2AA", "#A8E6FF", "#FFE6B8"] + accentHexes {
+            let normalized = normalizeHex(raw)
+            if seen.insert(normalized).inserted {
+                unique.append(normalized)
+            }
+        }
+        var workItems: [(VFXKind, String, String)] = []
+        for hex in unique {
+            for kind in VFXKind.allCases {
+                let keyString = "\(kind.rawValue)|\(hex)"
+                if cacheBox.cache.object(forKey: keyString as NSString) == nil && inFlightBox.begin(keyString) {
+                    workItems.append((kind, hex, keyString))
+                }
+            }
+        }
+        guard !workItems.isEmpty else { return }
+        DispatchQueue.global(qos: .utility).async {
+            for (kind, hex, keyString) in workItems {
+                _ = Self.image(kind: kind, accentHex: hex)
+                inFlightBox.end(keyString)
+            }
+        }
+    }
+
+    static func image(kind: VFXKind, accentHex: String) -> CGImage? {
+        let normalized = normalizeHex(accentHex)
+        let key = "\(kind.rawValue)|\(normalized)" as NSString
+        if let cached = cacheBox.cache.object(forKey: key) {
+            return cached
+        }
+        let rendered = renderBuffer(kind: kind, accentHex: normalized)
+        let data = Data(rendered.bytes)
+        guard let provider = CGDataProvider(data: data as CFData) else { return nil }
+        let bitmapInfo = CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue)
+            .union(.byteOrder32Big)
+        guard let cgImage = CGImage(
+            width: rendered.width,
+            height: rendered.height,
+            bitsPerComponent: 8,
+            bitsPerPixel: 32,
+            bytesPerRow: rendered.width * 4,
+            space: srgbColorSpace,
+            bitmapInfo: bitmapInfo,
+            provider: provider,
+            decode: nil,
+            shouldInterpolate: true,
+            intent: .defaultIntent
+        ) else {
+            return nil
+        }
+        cacheBox.cache.setObject(cgImage, forKey: key)
+        return cgImage
+    }
+
+    static func renderBuffer(kind: VFXKind, accentHex: String) -> (width: Int, height: Int, bytes: [UInt8]) {
+        let normalized = normalizeHex(accentHex)
+        let accent = hexRGB(normalized)
+        let width: Int
+        let height: Int
+        switch kind {
+        case .nebulaBlast: width = 96; height = 96
+        case .shockShell: width = 112; height = 112
+        case .opticalFlare: width = 96; height = 96
+        case .plasmaBeam: width = 128; height = 40
+        case .dustFan: width = 112; height = 56
+        }
+
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        let invW = 1.0 / Float(width)
+        let invH = 1.0 / Float(height)
+        let seed = Float(normalized.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) } & 0x03FF) * 0.173
+
+        for py in 0..<height {
+            let vNorm = (Float(py) + 0.5) * invH // 0 top .. 1 bottom
+            let vSigned = (0.5 - vNorm) * 2.0     // +1 top .. -1 bottom
+            let rowBase = py * width * 4
+            for px in 0..<width {
+                let uNorm = (Float(px) + 0.5) * invW // 0 left .. 1 right
+                let uSigned = (uNorm - 0.5) * 2.0    // -1 left .. +1 right
+
+                let r: Float
+                let g: Float
+                let b: Float
+                let a: Float
+
+                switch kind {
+                case .nebulaBlast:
+                    let rad = sqrt(uSigned * uSigned + vSigned * vSigned)
+                    let edge = smoothstep(0.98, 0.56, rad)
+                    if edge <= 0.001 { continue }
+                    let wx = fbm(uSigned * 2.4 + seed, vSigned * 2.4 - seed, octaves: 3) - 0.5
+                    let wy = fbm(uSigned * 2.4 - seed + 3.1, vSigned * 2.4 + seed - 1.7, octaves: 3) - 0.5
+                    let n1 = fbm((uSigned + wx * 0.95) * 3.1 + seed, (vSigned + wy * 0.95) * 3.1, octaves: 3)
+                    let n2 = fbm((uSigned - wy * 0.70) * 5.6 - seed, (vSigned + wx * 0.70) * 5.6, octaves: 2)
+                    let lacy = pow(clamp01(n1 * 0.78 + n2 * 0.32), 1.35)
+                    let gaussian = exp(-rad * rad * 3.1)
+                    let core = exp(-rad * rad * 10.5)
+                    let density = clamp01((lacy * gaussian * 1.45 + core * 0.55) * edge)
+                    if density <= 0.002 { continue }
+                    // Warm golden-white inner furnace transitioning into lacy accent tendrils
+                    let heatMix = clamp01(core * 1.2 + (1.0 - rad) * lacy * 0.45)
+                    r = mix(accent.0, 1.0, heatMix)
+                    g = mix(accent.1, 0.90, heatMix)
+                    b = mix(accent.2, 0.68, heatMix * 0.85)
+                    a = clamp01(density * 0.92)
+
+                case .shockShell:
+                    let rad = sqrt(uSigned * uSigned + vSigned * vSigned)
+                    let outerFade = smoothstep(0.98, 0.82, rad)
+                    if outerFade <= 0.001 || rad < 0.25 { continue }
+                    let ang = atan2(vSigned, uSigned)
+                    let ca = cos(ang)
+                    let sa = sin(ang)
+                    let clump = fbm(ca * 3.2 + seed, sa * 3.2 - seed, octaves: 3)
+                    let fine = fbm(ca * 8.5 - seed + rad * 4.0, sa * 8.5 + seed - rad * 4.0, octaves: 2)
+                    let rFront: Float = 0.78 + (clump - 0.5) * 0.06
+                    let distFromFront = rad - rFront
+                    // Sharp luminous outer front + trailing turbulent wake inward
+                    let frontBand = exp(-pow(distFromFront / 0.042, 2.0))
+                    let wake = distFromFront < 0 ? exp(-pow(distFromFront / 0.16, 2.0)) * (0.40 + 0.60 * fine) : 0
+                    let angularMod = 0.58 + 0.68 * clump
+                    let intensity = clamp01((frontBand * 1.15 + wake * 0.58) * angularMod * outerFade)
+                    if intensity <= 0.002 { continue }
+                    let hot = clamp01(frontBand * 0.82 + fine * 0.18)
+                    r = mix(accent.0, 1.0, hot)
+                    g = mix(accent.1, 0.96, hot)
+                    b = mix(accent.2, 0.88, hot * 0.9)
+                    a = clamp01(intensity)
+
+                case .opticalFlare:
+                    let rad = sqrt(uSigned * uSigned + vSigned * vSigned)
+                    let edge = smoothstep(0.98, 0.70, rad)
+                    if edge <= 0.001 { continue }
+                    let core = exp(-rad * rad * 46.0)
+                    let innerCorona = exp(-rad * rad * 11.0)
+                    let halo = exp(-rad * rad * 3.6)
+                    // Delicate JWST/Hubble cross diffraction spikes
+                    let spikeX = exp(-pow(abs(vSigned) / 0.022, 2.0)) * exp(-abs(uSigned) * 3.4)
+                    let spikeY = exp(-pow(abs(uSigned) / 0.022, 2.0)) * exp(-abs(vSigned) * 3.4)
+                    // Faint 45-degree secondary spikes
+                    let d1 = (uSigned + vSigned) * 0.70710678
+                    let d2 = (uSigned - vSigned) * 0.70710678
+                    let diag1 = exp(-pow(abs(d1) / 0.018, 2.0)) * exp(-abs(d2) * 5.2) * 0.42
+                    let diag2 = exp(-pow(abs(d2) / 0.018, 2.0)) * exp(-abs(d1) * 5.2) * 0.42
+                    let spikeSum = clamp01(spikeX + spikeY + diag1 + diag2)
+                    let total = clamp01((core * 1.35 + innerCorona * 0.65 + halo * 0.34 + spikeSum * 0.78) * edge)
+                    if total <= 0.002 { continue }
+                    let whiteMix = clamp01(core * 1.4 + spikeSum * 0.55 + innerCorona * 0.45)
+                    r = mix(accent.0, 1.0, whiteMix)
+                    g = mix(accent.1, 0.96, whiteMix)
+                    b = mix(accent.2, 0.90, whiteMix)
+                    a = total
+
+                case .plasmaBeam:
+                    // Base at left (uNorm = 0) tapering & glowing outward to tip (uNorm = 1)
+                    let baseIn = smoothstep(0.0, 0.07, uNorm)
+                    let tipOut = smoothstep(1.0, 0.68, uNorm)
+                    let longFade = exp(-uNorm * 2.15) * baseIn * tipOut
+                    if longFade <= 0.002 { continue }
+                    let striation = 0.68 + 0.52 * fbm(uNorm * 9.5 + seed, vSigned * 3.2 - seed, octaves: 2)
+                    let sheathW: Float = 0.14 + uNorm * 0.40
+                    let spineW: Float = 0.055 + uNorm * 0.085
+                    let sheath = exp(-pow(vSigned / sheathW, 2.0))
+                    let spine = exp(-pow(vSigned / spineW, 2.0))
+                    let beamA = clamp01((sheath * 0.62 + spine * 0.85) * longFade * striation)
+                    if beamA <= 0.002 { continue }
+                    let coreMix = clamp01(spine * 1.15 * (1.0 - uNorm * 0.45))
+                    r = mix(accent.0, 1.0, coreMix)
+                    g = mix(accent.1, 0.99, coreMix)
+                    b = mix(accent.2, 0.96, coreMix)
+                    a = beamA
+
+                case .dustFan:
+                    // Gently curved FBM dust tail fan emanating from left center
+                    let baseIn = smoothstep(0.0, 0.10, uNorm)
+                    let tipOut = smoothstep(1.0, 0.60, uNorm)
+                    let longFade = exp(-uNorm * 1.85) * baseIn * tipOut
+                    if longFade <= 0.002 { continue }
+                    let curveCenter = -uNorm * uNorm * 0.24
+                    let fanW: Float = 0.18 + uNorm * 0.50
+                    let dy = (vSigned - curveCenter) / fanW
+                    let mask = exp(-dy * dy * 1.8)
+                    let dustTex = 0.58 + 0.56 * fbm(uNorm * 5.2 + seed, vSigned * 4.5 + seed, octaves: 2)
+                    let outA = clamp01(mask * longFade * dustTex * 0.72)
+                    if outA <= 0.002 { continue }
+                    r = mix(accent.0, 1.0, 0.55)
+                    g = mix(accent.1, 0.92, 0.55)
+                    b = mix(accent.2, 0.76, 0.45)
+                    a = outA
+                }
+
+                let idx = rowBase + px * 4
+                let aByte = UInt8((clamp01(a) * 255.0).rounded())
+                let rByte = min(aByte, UInt8((clamp01(r) * clamp01(a) * 255.0).rounded()))
+                let gByte = min(aByte, UInt8((clamp01(g) * clamp01(a) * 255.0).rounded()))
+                let bByte = min(aByte, UInt8((clamp01(b) * clamp01(a) * 255.0).rounded()))
+                bytes[idx] = rByte
+                bytes[idx + 1] = gByte
+                bytes[idx + 2] = bByte
+                bytes[idx + 3] = aByte
+            }
+        }
+        return (width, height, bytes)
+    }
+
+    // MARK: - Self-Contained Math & Hex Helpers
+
+    @inline(__always)
+    private static func clamp01(_ x: Float) -> Float {
+        min(max(x, 0.0), 1.0)
+    }
+
+    @inline(__always)
+    private static func mix(_ a: Float, _ b: Float, _ t: Float) -> Float {
+        a + (b - a) * clamp01(t)
+    }
+
+    @inline(__always)
+    private static func smoothstep(_ e0: Float, _ e1: Float, _ x: Float) -> Float {
+        let span = e1 - e0
+        if abs(span) < 1e-6 { return x >= e1 ? 1.0 : 0.0 }
+        let t = clamp01((x - e0) / span)
+        return t * t * (3.0 - 2.0 * t)
+    }
+
+    @inline(__always)
+    private static func hash2(_ x: Float, _ y: Float) -> Float {
+        let d = sin(x * 127.1 + y * 311.7) * 43_758.5453
+        return d - floor(d)
+    }
+
+    private static func valueNoise(_ x: Float, _ y: Float) -> Float {
+        let ix = floor(x)
+        let iy = floor(y)
+        let fx = x - ix
+        let fy = y - iy
+        let sx = fx * fx * (3.0 - 2.0 * fx)
+        let sy = fy * fy * (3.0 - 2.0 * fy)
+        let a = hash2(ix, iy)
+        let b = hash2(ix + 1, iy)
+        let c = hash2(ix, iy + 1)
+        let d = hash2(ix + 1, iy + 1)
+        return mix(mix(a, b, sx), mix(c, d, sx), sy)
+    }
+
+    private static func fbm(_ x: Float, _ y: Float, octaves: Int = 4) -> Float {
+        var sum: Float = 0
+        var amp: Float = 0.5
+        var freq: Float = 1.0
+        var norm: Float = 0
+        for _ in 0..<octaves {
+            sum += valueNoise(x * freq, y * freq) * amp
+            norm += amp
+            freq *= 2.07
+            amp *= 0.5
+        }
+        return norm > 0 ? sum / norm : 0
+    }
+
+    private static func normalizeHex(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+            .uppercased()
+        if trimmed.count == 6, UInt32(trimmed, radix: 16) != nil {
+            return "#\(trimmed)"
+        }
+        return "#FFD166"
+    }
+
+    private static func hexRGB(_ hex: String) -> (Float, Float, Float) {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        guard cleaned.count == 6, let val = UInt32(cleaned, radix: 16) else {
+            return (1.0, 0.82, 0.40)
+        }
+        let r = Float((val >> 16) & 0xFF) / 255.0
+        let g = Float((val >> 8) & 0xFF) / 255.0
+        let b = Float(val & 0xFF) / 255.0
+        return (r, g, b)
+    }
+}

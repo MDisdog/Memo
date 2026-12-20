@@ -821,7 +821,7 @@ struct BubbleSettingsView: View {
 
                 featureToggle(
                     title: "Magnetic Snap to Screen Edges & Stickies",
-                    detail: "Aligns sticky notes cleanly along screen margins and neighboring notes while dragging.",
+                    detail: "Gently aligns sticky notes to screen margins and nearby notes on release (hold Option to bypass).",
                     keyPath: \.sticky.snapToEdgesEnabled
                 )
             }
@@ -991,15 +991,53 @@ struct BubbleSettingsView: View {
     // MARK: Star Mode Settings Cards
 
     private var starSystemsCard: some View {
-        sectionBox(title: "Star Systems") {
+        let multiBinding = Binding<Bool>(
+            get: { settings.star.multiSystemEnabled },
+            set: { newValue in
+                settingsStore.update {
+                    $0.star.multiSystemEnabled = newValue
+                    if newValue { $0.star.slingshotModeEnabled = false }
+                }
+            }
+        )
+        let slingshotBinding = Binding<Bool>(
+            get: { settings.star.slingshotModeEnabled },
+            set: { newValue in
+                settingsStore.update {
+                    $0.star.slingshotModeEnabled = newValue
+                    if newValue { $0.star.multiSystemEnabled = false }
+                }
+            }
+        )
+        return sectionBox(title: "Star Systems") {
             VStack(alignment: .leading, spacing: 11) {
-                featureToggle(
-                    title: "Multi-System Mode",
-                    detail: "Partition pinned tasks into independent star systems with zero gravity between systems. Drag any star to move its entire system as a unit.",
-                    keyPath: \.star.multiSystemEnabled
-                )
+                Toggle(isOn: slingshotBinding) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Gravity Slingshot Mode")
+                            .font(.callout.weight(.medium))
+                        Text("Heavy tasks form gravity wells while lighter tasks line up behind the movable launch point, follow the recommended fastest slingshot arc, display live km flight distance, and return automatically to the queue. Drag the \"发射点\" handle to reposition the launcher anytime.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .toggleStyle(.switch)
 
-                if settings.star.multiSystemEnabled {
+                Divider()
+
+                Toggle(isOn: multiBinding) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Multi-System Mode")
+                            .font(.callout.weight(.medium))
+                        Text("Partition pinned tasks into independent star systems with zero gravity between systems. Drag any star to move its entire system as a unit.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .toggleStyle(.switch)
+
+                if settings.star.multiSystemEnabled && !settings.star.slingshotModeEnabled {
                     Divider()
                     HStack(spacing: 12) {
                         VStack(alignment: .leading, spacing: 2) {
@@ -1100,18 +1138,31 @@ struct BubbleSettingsView: View {
                     keyPath: \.star.showCelestialClass
                 )
 
+                Divider()
+
+                featureToggle(
+                    title: "Collision Explosion Particles",
+                    detail: "Emit luminous explosion particles during high-speed celestial impacts. Turn off for clean elastic bounces with no particle effects.",
+                    keyPath: \.star.collisionExplosionsEnabled
+                )
+
                 if settings.bubblesEnabled && !store.pinnedEntries.isEmpty {
                     Divider()
                     HStack {
-                        Text("Reset all pinned bodies into balanced zero-momentum Keplerian orbits.")
+                        Text(settings.star.slingshotModeEnabled
+                             ? "Reset gravity wells, return the launch point to default, and line up all projectiles."
+                             : "Reset all pinned bodies into balanced zero-momentum Keplerian orbits.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         Spacer()
                         Button {
                             NotificationCenter.default.post(name: BubbleAppNotification.arrangeBubbles, object: nil)
                         } label: {
-                            Label("Re-establish Stable Orbits", systemImage: "arrow.triangle.2.circlepath")
-                                .font(.caption.weight(.medium))
+                            Label(
+                                settings.star.slingshotModeEnabled ? "Reset Slingshot Arena" : "Re-establish Stable Orbits",
+                                systemImage: "arrow.triangle.2.circlepath"
+                            )
+                            .font(.caption.weight(.medium))
                         }
                         .controlSize(.small)
                     }

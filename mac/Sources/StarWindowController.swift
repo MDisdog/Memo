@@ -18,21 +18,36 @@ final class StarStagePanel: NSPanel {
 
 final class StarStageView: NSView {
     weak var controller: StarDesktopController?
-    let overlayView: StarStageOverlayView
+    let staticOverlayView: StarStaticOverlayView
+    let trailsOverlayView: StarTrailsOverlayView
+    let particleOverlayView: StarParticleOverlayView
+    let interactiveOverlayView: StarInteractiveOverlayView
     let itemsContainerView: NSView
     private var trackingArea: NSTrackingArea?
 
     init(frame: NSRect, controller: StarDesktopController) {
         self.controller = controller
         let localBounds = NSRect(origin: .zero, size: frame.size)
-        self.overlayView = StarStageOverlayView(frame: localBounds)
+        self.staticOverlayView = StarStaticOverlayView(frame: localBounds)
+        self.trailsOverlayView = StarTrailsOverlayView(frame: localBounds)
+        self.particleOverlayView = StarParticleOverlayView(frame: localBounds)
+        self.interactiveOverlayView = StarInteractiveOverlayView(frame: localBounds)
         self.itemsContainerView = NSView(frame: localBounds)
         super.init(frame: frame)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
 
-        overlayView.autoresizingMask = [.width, .height]
-        addSubview(overlayView)
+        staticOverlayView.autoresizingMask = [.width, .height]
+        addSubview(staticOverlayView)
+
+        trailsOverlayView.autoresizingMask = [.width, .height]
+        addSubview(trailsOverlayView)
+
+        particleOverlayView.autoresizingMask = [.width, .height]
+        addSubview(particleOverlayView)
+
+        interactiveOverlayView.autoresizingMask = [.width, .height]
+        addSubview(interactiveOverlayView)
 
         itemsContainerView.wantsLayer = true
         itemsContainerView.layer?.backgroundColor = NSColor.clear.cgColor
@@ -89,6 +104,10 @@ final class StarStageView: NSView {
 
     override func mouseDown(with event: NSEvent) {
         let local = convert(event.locationInWindow, from: nil)
+        if controller?.hitTestLaunchpadHandle(atStagePoint: local, modifiers: event.modifierFlags) == true {
+            controller?.handleLaunchpadMouseDown(event: event)
+            return
+        }
         guard let hit = topStarItem(at: local) else {
             controller?.refreshHoverAndPassThrough()
             return
@@ -136,15 +155,50 @@ final class StarDesktopController: NSObject, ObservableObject {
     private var activeDragID: String?
 
     private static let savedSystemCentersKey = "Memo.StarMode.SystemCenters"
+    private static let savedSlingshotLaunchPointKey = "Memo.StarMode.SlingshotLaunchPoint"
+
+    private struct PredictedPathCacheKey: Equatable {
+        let id: String
+        let posX: Int
+        let posY: Int
+        let velX: Int
+        let velY: Int
+        let gravityQ: Int
+        let wellsHash: Int
+    }
+
+    private struct RecommendedTrajectoryCacheKey: Equatable {
+        let lpX: Int
+        let lpY: Int
+        let readyR: Int
+        let gravityQ: Int
+        let wellsHash: Int
+        let boundsW: Int
+        let boundsH: Int
+    }
 
     private(set) var world = StarPhysicsWorld()
     private var hasInitializedOrbits = false
     private var lastAppliedSpacingScale: Double?
     private var lastAppliedMultiSystem: Bool?
     private var lastAppliedGrouping: StarSystemGrouping?
+    private var lastAppliedSlingshotMode: Bool?
     private var savedSystemCenters: [String: CGPoint] = [:]
+    private var savedSlingshotLaunchPoint: CGPoint?
     private var activeSystemDragID: String?
     private var lastSystemDragCursor: CGPoint = .zero
+    private var isDraggingLaunchpad = false
+    private var isHoveringLaunchpad = false
+    private var launchpadDragOffset: CGSize = .zero
+    private var lastDraggedCursor: CGPoint?
+    private var lastTrailsRenderTime: TimeInterval = 0
+    private var lastInteractiveRenderTime: TimeInterval = 0
+    private var lastInteractiveWasNonEmpty: Bool = false
+    private var cachedPredictedKey: PredictedPathCacheKey?
+    private var cachedPredictedPath: [CGPoint] = []
+    private var cachedRecommendedKey: RecommendedTrajectoryCacheKey?
+    private var cachedRecommendedTrajectory: RecommendedSlingshotTrajectory?
+    private var pendingHoverRefresh = false
     private var displayLink: CADisplayLink?
     private var fallbackTimer: Timer?
     private var lastStepTimestamp: TimeInterval?
@@ -178,6 +232,7 @@ final class StarDesktopController: NSObject, ObservableObject {
         self.store = store
         self.settingsStore = settingsStore
         self.savedSystemCenters = Self.loadSavedSystemCenters()
+        self.savedSlingshotLaunchPoint = Self.loadSavedSlingshotLaunchPoint()
         super.init()
     }
 
@@ -309,6 +364,13 @@ final class StarDesktopController: NSObject, ObservableObject {
         hoveredID = nil
         activeDragID = nil
         activeSystemDragID = nil
+        isDraggingLaunchpad = false
+        isHoveringLaunchpad = false
+        lastDraggedCursor = nil
+        cachedPredictedKey = nil
+        cachedPredictedPath = []
+        cachedRecommendedKey = nil
+        cachedRecommendedTrajectory = nil
         stagePanel?.orderOut(nil)
         stagePanel = nil
         stageView = nil
@@ -322,6 +384,7 @@ final class StarDesktopController: NSObject, ObservableObject {
         lastAppliedSpacingScale = nil
         lastAppliedMultiSystem = nil
         lastAppliedGrouping = nil
+        lastAppliedSlingshotMode = nil
         tearDownStagePanel()
     }
 
@@ -362,7 +425,8 @@ final class StarDesktopController: NSObject, ObservableObject {
         let clampedStar = settings.star.clamped
         let gravityScale = CGFloat(clampedStar.gravityScale)
         let spacingScale = CGFloat(clampedStar.orbitSpacingScale)
-        let multiEnabled = clampedStar.multiSystemEnabled
+        let slingshotEnabled = clampedStar.slingshotModeEnabled
+        let multiEnabled = !slingshotEnabled && clampedStar.multiSystemEnabled
         let grouping = clampedStar.systemGrouping
 
         // Partition pinned entries into either one unified system or isolated groups.
@@ -422,11 +486,13 @@ final class StarDesktopController: NSObject, ObservableObject {
         let regionByID = Dictionary(uniqueKeysWithValues: regions.map { ($0.id, $0) })
         world.setSystems(regions)
 
-        let modeChanged = (lastAppliedMultiSystem != nil && lastAppliedMultiSystem != multiEnabled)
+        let slingshotChanged = (lastAppliedSlingshotMode != nil && lastAppliedSlingshotMode != slingshotEnabled)
+        let modeChanged = slingshotChanged
+            || (lastAppliedMultiSystem != nil && lastAppliedMultiSystem != multiEnabled)
             || (lastAppliedGrouping != nil && lastAppliedGrouping != grouping && multiEnabled)
         let spacingChanged = lastAppliedSpacingScale != nil && abs((lastAppliedSpacingScale ?? 1.0) - clampedStar.orbitSpacingScale) > 0.005
         var coreMembershipChanged = removedPrimary
-        if !coreMembershipChanged && hasInitializedOrbits {
+        if !coreMembershipChanged && hasInitializedOrbits && !slingshotEnabled {
             for entry in pinned {
                 let groupID = entryGroupByID[entry.id]?.id ?? StarPhysicsWorld.defaultSystemID
                 let rawMass = CelestialMassResolver.resolvedMass(for: entry, now: now)
@@ -482,7 +548,9 @@ final class StarDesktopController: NSObject, ObservableObject {
                 body.systemID = group.id
                 body.rawMass = rawMass
                 if !shouldArrangeAll && body.isPrimary {
-                    if body.coreCount >= 2 {
+                    if slingshotEnabled {
+                        body.mass = min(max(rawMass * 4.5, 260.0), 540.0)
+                    } else if body.coreCount >= 2 {
                         let topCoreRaw = groupTopCoreRaw[group.id] ?? rawMass
                         body.mass = max(topCoreRaw, 180.0)
                     } else if !multiEnabled && world.bodies.count == 1 {
@@ -490,7 +558,7 @@ final class StarDesktopController: NSObject, ObservableObject {
                     } else {
                         body.mass = max(rawMass, 220.0)
                     }
-                } else if !shouldArrangeAll && !multiEnabled && world.bodies.count == 1 {
+                } else if !shouldArrangeAll && !multiEnabled && !slingshotEnabled && world.bodies.count == 1 {
                     body.mass = rawMass
                 }
                 body.radius = radius
@@ -514,6 +582,12 @@ final class StarDesktopController: NSObject, ObservableObject {
                     targetR = 0
                     spawnMass = rawMass
                     spawnCoreCount = 1
+                } else if slingshotEnabled {
+                    spawnPos = world.resolvedSlingshotLaunchPoint(in: bounds)
+                    spawnVel = .zero
+                    targetR = 0
+                    spawnMass = world.bodies.isEmpty ? rawMass : 0.25
+                    spawnCoreCount = max(1, groupCoreCount[group.id] ?? 1)
                 } else {
                     let existingCoreCount = max(1, groupCoreCount[group.id] ?? 1)
                     let existingCoreMass = groupCoreTotalMass[group.id] ?? max(rawMass, 220.0)
@@ -551,9 +625,13 @@ final class StarDesktopController: NSObject, ObservableObject {
                     celestialType: type
                 )
                 world.upsert(body)
-                let content = makeContentState(for: entry, type: type, diameter: diameter, body: body, settings: settings)
+                if !shouldArrangeAll && slingshotEnabled {
+                    world.stageNewSlingshotProjectile(id: entry.id, bounds: bounds)
+                }
+                let finalBody = world.body(id: entry.id) ?? body
+                let content = makeContentState(for: entry, type: type, diameter: diameter, body: finalBody, settings: settings)
                 let item = StarItemView(content: content, entryID: entry.id)
-                item.frame.origin = itemOrigin(center: spawnPos, coreDiameter: diameter, stageOrigin: stageOrigin)
+                item.frame.origin = itemOrigin(center: finalBody.position, coreDiameter: diameter, stageOrigin: stageOrigin)
                 stage.itemsContainerView.addSubview(item)
                 itemViews[entry.id] = item
                 lastPushedContents[entry.id] = content
@@ -561,11 +639,25 @@ final class StarDesktopController: NSObject, ObservableObject {
         }
 
         if shouldArrangeAll {
-            world.arrangeInStableOrbits(bounds: bounds, gravityScale: gravityScale, spacingScale: spacingScale, enforceHierarchy: true)
+            if slingshotEnabled {
+                world.arrangeForSlingshot(
+                    bounds: bounds,
+                    gravityScale: gravityScale,
+                    spacingScale: spacingScale,
+                    savedLaunchPoint: savedSlingshotLaunchPoint
+                )
+            } else {
+                world.arrangeInStableOrbits(bounds: bounds, gravityScale: gravityScale, spacingScale: spacingScale, enforceHierarchy: true)
+            }
+            cachedPredictedKey = nil
+            cachedPredictedPath = []
+            cachedRecommendedKey = nil
+            cachedRecommendedTrajectory = nil
             hasInitializedOrbits = true
             lastAppliedSpacingScale = clampedStar.orbitSpacingScale
             lastAppliedMultiSystem = multiEnabled
             lastAppliedGrouping = grouping
+            lastAppliedSlingshotMode = slingshotEnabled
             for body in world.bodies {
                 if let item = itemViews[body.id] {
                     item.frame.origin = itemOrigin(center: body.position, coreDiameter: body.radius * 2, stageOrigin: stageOrigin)
@@ -574,9 +666,14 @@ final class StarDesktopController: NSObject, ObservableObject {
         } else {
             lastAppliedMultiSystem = multiEnabled
             lastAppliedGrouping = grouping
+            lastAppliedSlingshotMode = slingshotEnabled
         }
 
         CATransaction.commit()
+
+        if !settings.star.collisionExplosionsEnabled {
+            world.clearDisruptionsAndExplosions(bounds: bounds)
+        }
 
         updateOverlay(stage: stage, bounds: bounds, stageOrigin: stageOrigin, settings: settings)
         syncDetailCardIfNeeded()
@@ -602,23 +699,39 @@ final class StarDesktopController: NSObject, ObservableObject {
                 accentHex: sys.accentHex
             )
         }
-        if !groupSpecs.isEmpty {
-            let freshRegions = StarPhysicsWorld.computeSystemRegions(
-                groupSpecs: groupSpecs,
+        if clampedStar.slingshotModeEnabled {
+            savedSlingshotLaunchPoint = nil
+            Self.persistSavedSlingshotLaunchPoint(nil)
+            world.arrangeForSlingshot(
                 bounds: bounds,
+                gravityScale: CGFloat(clampedStar.gravityScale),
                 spacingScale: CGFloat(clampedStar.orbitSpacingScale),
-                savedCenters: [:]
+                savedLaunchPoint: nil
             )
-            world.setSystems(freshRegions)
+        } else {
+            if !groupSpecs.isEmpty {
+                let freshRegions = StarPhysicsWorld.computeSystemRegions(
+                    groupSpecs: groupSpecs,
+                    bounds: bounds,
+                    spacingScale: CGFloat(clampedStar.orbitSpacingScale),
+                    savedCenters: [:]
+                )
+                world.setSystems(freshRegions)
+            }
+            world.arrangeInStableOrbits(
+                bounds: bounds,
+                gravityScale: CGFloat(clampedStar.gravityScale),
+                spacingScale: CGFloat(clampedStar.orbitSpacingScale),
+                enforceHierarchy: true
+            )
         }
-        world.arrangeInStableOrbits(
-            bounds: bounds,
-            gravityScale: CGFloat(clampedStar.gravityScale),
-            spacingScale: CGFloat(clampedStar.orbitSpacingScale),
-            enforceHierarchy: true
-        )
         lastAppliedSpacingScale = clampedStar.orbitSpacingScale
+        lastAppliedSlingshotMode = clampedStar.slingshotModeEnabled
         previousPositionsByID.removeAll(keepingCapacity: true)
+        cachedPredictedKey = nil
+        cachedPredictedPath = []
+        cachedRecommendedKey = nil
+        cachedRecommendedTrajectory = nil
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -644,6 +757,9 @@ final class StarDesktopController: NSObject, ObservableObject {
         if hoveredID == id { hoveredID = nil }
         if activeDragID == id { activeDragID = nil }
         world.removeBody(id: id)
+        if settingsStore.settings.star.slingshotModeEnabled {
+            world.normalizeSlingshotQueue()
+        }
     }
 
     private func makeContentState(
@@ -758,7 +874,11 @@ final class StarDesktopController: NSObject, ObservableObject {
         let bounds = desktopBounds
         let stageOrigin = stageFrame(for: bounds).origin
 
-        if let sysDragID = activeSystemDragID {
+        if isDraggingLaunchpad {
+            let cursor = cursorLocationProvider()
+            let target = CGPoint(x: cursor.x + launchpadDragOffset.width, y: cursor.y + launchpadDragOffset.height)
+            world.setSlingshotLaunchPoint(target, bounds: bounds, snapReadyBody: true)
+        } else if let sysDragID = activeSystemDragID {
             let cursor = cursorLocationProvider()
             let totalCursorDist = hypot(cursor.x - dragStartCursor.x, cursor.y - dragStartCursor.y)
             if activeDragID != inspectedEntryID || totalCursorDist >= 5.0 {
@@ -772,13 +892,17 @@ final class StarDesktopController: NSObject, ObservableObject {
             }
         } else if let dragID = activeDragID, let dragBody = world.body(id: dragID), dragBody.isDragging {
             let cursor = cursorLocationProvider()
-            let cursorDist = hypot(cursor.x - dragStartCursor.x, cursor.y - dragStartCursor.y)
-            if dragID != inspectedEntryID || cursorDist >= 5.0 {
-                if inspectedEntryID == dragID { dismissDetailCard() }
-                let rawCenter = CGPoint(x: cursor.x + dragGrabOffset.width, y: cursor.y + dragGrabOffset.height)
-                let clamped = clampCenter(rawCenter, radius: dragBody.radius, bounds: bounds)
-                dragAccumulatedTravel += hypot(clamped.x - dragBody.position.x, clamped.y - dragBody.position.y)
-                world.drag(id: dragID, to: clamped, time: CACurrentMediaTime())
+            let movedSinceLast = lastDraggedCursor.map { hypot(cursor.x - $0.x, cursor.y - $0.y) > 0.25 } ?? true
+            if movedSinceLast {
+                let cursorDist = hypot(cursor.x - dragStartCursor.x, cursor.y - dragStartCursor.y)
+                if dragID != inspectedEntryID || cursorDist >= 5.0 {
+                    if inspectedEntryID == dragID { dismissDetailCard() }
+                    let rawCenter = CGPoint(x: cursor.x + dragGrabOffset.width, y: cursor.y + dragGrabOffset.height)
+                    let clamped = clampCenter(rawCenter, radius: dragBody.radius, bounds: bounds)
+                    dragAccumulatedTravel += hypot(clamped.x - dragBody.position.x, clamped.y - dragBody.position.y)
+                    world.drag(id: dragID, to: clamped, time: CACurrentMediaTime())
+                    lastDraggedCursor = cursor
+                }
             }
         }
 
@@ -792,15 +916,17 @@ final class StarDesktopController: NSObject, ObservableObject {
         }
 
         let alpha = CGFloat(min(max(physicsAccumulator / Self.fixedPhysicsDt, 0), 1))
+        let slingshotEnabled = settings.star.slingshotModeEnabled
+        let farBounds = bounds.insetBy(dx: -240, dy: -240)
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        for (id, item) in itemViews {
-            guard let body = world.body(id: id) else { continue }
+        for body in world.bodies {
+            guard let item = itemViews[body.id] else { continue }
             let renderCenter: CGPoint
             if body.isDragging || body.isLocked {
                 renderCenter = body.position
-            } else if let prev = previousPositionsByID[id] {
+            } else if let prev = previousPositionsByID[body.id] {
                 renderCenter = CGPoint(
                     x: prev.x + (body.position.x - prev.x) * alpha,
                     y: prev.y + (body.position.y - prev.y) * alpha
@@ -809,11 +935,59 @@ final class StarDesktopController: NSObject, ObservableObject {
                 renderCenter = body.position
             }
             let diameter = body.radius * 2.0
-            let origin = itemOrigin(center: renderCenter, coreDiameter: diameter, stageOrigin: stageOrigin)
-            if abs(item.frame.origin.x - origin.x) > 0.01 || abs(item.frame.origin.y - origin.y) > 0.01 {
-                item.setFrameOrigin(origin)
+            let isFarOffScreen = slingshotEnabled && !farBounds.contains(renderCenter)
+            if item.isHidden != isFarOffScreen {
+                item.isHidden = isFarOffScreen
             }
-            item.stepVisualScale(isDragging: body.isDragging, isHovered: hoveredID == id, dt: CGFloat(frameDt))
+            if !isFarOffScreen {
+                let origin = itemOrigin(center: renderCenter, coreDiameter: diameter, stageOrigin: stageOrigin)
+                if abs(item.frame.origin.x - origin.x) > 0.01 || abs(item.frame.origin.y - origin.y) > 0.01 {
+                    item.setFrameOrigin(origin)
+                }
+                let baseScale: CGFloat
+                let targetAlpha: CGFloat
+                let tidalStretch: CGFloat
+                let tidalAngle: CGFloat
+                switch body.disruptionPhase {
+                case .streaming:
+                    item.isInteractive = false
+                    baseScale = 0.18
+                    targetAlpha = 0.0
+                    tidalStretch = 0.0
+                    tidalAngle = 0.0
+                case .accreting(let elapsed, _):
+                    item.isInteractive = true
+                    let p = min(max(CGFloat(elapsed / max(StarPhysicsTuning.disruptionAccreteDuration, 0.01)), 0.0), 1.0)
+                    baseScale = 0.25 + 0.75 * p
+                    targetAlpha = p * p
+                    tidalStretch = 0.0
+                    tidalAngle = 0.0
+                case .intact:
+                    item.isInteractive = true
+                    switch body.slingshotState {
+                    case .queued where slingshotEnabled && !body.isDragging:
+                        baseScale = StarPhysicsTuning.slingshotQueueScale
+                        targetAlpha = 0.88
+                    case .returning where slingshotEnabled && !body.isDragging:
+                        baseScale = StarPhysicsTuning.slingshotQueueScale
+                        targetAlpha = 0.90
+                    default:
+                        baseScale = 1.0
+                        targetAlpha = 1.0
+                    }
+                    tidalStretch = 0.0
+                    tidalAngle = 0.0
+                }
+                item.stepVisualTransform(
+                    baseScale: baseScale,
+                    targetAlpha: targetAlpha,
+                    isDragging: body.isDragging,
+                    isHovered: hoveredID == body.id,
+                    dt: CGFloat(frameDt),
+                    tidalStretch: tidalStretch,
+                    tidalAngle: tidalAngle
+                )
+            }
         }
         CATransaction.commit()
 
@@ -822,7 +996,7 @@ final class StarDesktopController: NSObject, ObservableObject {
         }
 
         if let panel = stagePanel {
-            if activeDragID != nil || hoveredID != nil || panel.frame.contains(cursorLocationProvider()) {
+            if isDraggingLaunchpad || activeDragID != nil || hoveredID != nil || isHoveringLaunchpad || panel.frame.contains(cursorLocationProvider()) {
                 refreshHoverAndPassThrough()
             }
         }
@@ -846,7 +1020,9 @@ final class StarDesktopController: NSObject, ObservableObject {
             let radius = diameter * 0.5
             let desiredMass: CGFloat
             if body.isPrimary {
-                if body.coreCount >= 2 {
+                if settings.star.slingshotModeEnabled {
+                    desiredMass = min(max(rawMass * 4.5, 260.0), 540.0)
+                } else if body.coreCount >= 2 {
                     desiredMass = max(topCoreRawBySystem[body.systemID] ?? rawMass, 180.0)
                 } else if !settings.star.multiSystemEnabled && world.bodies.count == 1 {
                     desiredMass = rawMass
@@ -879,35 +1055,212 @@ final class StarDesktopController: NSObject, ObservableObject {
         stageOrigin: CGPoint,
         settings: BubbleSettings
     ) {
-        let overlay = stage.overlayView
-        overlay.stageOrigin = stageOrigin
-        overlay.showTrails = settings.star.showOrbitTrails
-        overlay.trails = settings.star.showOrbitTrails
-            ? world.bodies.map {
-                StarStageOverlayView.TrailSnapshot(id: $0.id, accentHex: $0.accentHex, points: $0.trail)
-            }
-            : []
+        let slingshotEnabled = settings.star.slingshotModeEnabled
+        let multiEnabled = !slingshotEnabled && settings.star.multiSystemEnabled
 
-        let multiEnabled = settings.star.multiSystemEnabled
-        overlay.showSystemBoundaries = multiEnabled && !world.systems.isEmpty
-        overlay.systemRegions = multiEnabled ? world.systems : []
+        // 1. Static overlay (boundaries, gravity wells, arcade launchpad & waiting queue track)
+        var staticState = StarStaticOverlayView.State()
+        staticState.stageOrigin = stageOrigin
+        staticState.showSystemBoundaries = multiEnabled && !world.systems.isEmpty
+        staticState.systemRegions = multiEnabled ? world.systems : []
         if let activeSys = activeSystemDragID {
-            overlay.highlightedSystemID = activeSys
+            staticState.highlightedSystemID = activeSys
         } else if let focusID = activeDragID ?? hoveredID, let body = world.body(id: focusID), multiEnabled {
-            overlay.highlightedSystemID = body.systemID
-        } else {
-            overlay.highlightedSystemID = nil
+            staticState.highlightedSystemID = body.systemID
+        }
+
+        var activeRecommended: RecommendedSlingshotTrajectory?
+        if slingshotEnabled {
+            let wells = world.bodies.filter(\.isPrimary)
+            staticState.gravityWells = wells.map {
+                StarStageOverlaySnapshotTypes.GravityWellSnapshot(
+                    center: $0.position,
+                    radius: $0.radius,
+                    mass: $0.mass,
+                    accentHex: $0.accentHex
+                )
+            }
+            if !world.bodies.isEmpty {
+                let layout = world.slingshotQueueSlotPositions(bounds: bounds)
+                let handleRect = SlingshotLaunchpadGeometry.handleRect(
+                    launchPoint: layout.launchPoint,
+                    readyRadius: layout.readyRadius,
+                    bounds: bounds
+                )
+                let hasReady = world.bodies.contains { $0.slingshotState == .ready }
+                staticState.launchpad = StarStageOverlaySnapshotTypes.LaunchpadSnapshot(
+                    launchPoint: layout.launchPoint,
+                    readyRadius: layout.readyRadius,
+                    queueDirX: layout.dirX,
+                    queueSlotCenters: layout.orderedSlotCenters,
+                    handleRect: handleRect,
+                    isHandleHovered: isHoveringLaunchpad,
+                    isHandleDragging: isDraggingLaunchpad,
+                    hasReadyBody: hasReady
+                )
+
+                var wellsHasher = Hasher()
+                for w in wells {
+                    wellsHasher.combine(Int(w.position.x.rounded()))
+                    wellsHasher.combine(Int(w.position.y.rounded()))
+                    wellsHasher.combine(Int(w.mass.rounded()))
+                    wellsHasher.combine(Int(w.radius.rounded()))
+                }
+                let recKey = RecommendedTrajectoryCacheKey(
+                    lpX: Int(layout.launchPoint.x.rounded()),
+                    lpY: Int(layout.launchPoint.y.rounded()),
+                    readyR: Int(layout.readyRadius.rounded()),
+                    gravityQ: Int((settings.star.clamped.gravityScale * 100.0).rounded()),
+                    wellsHash: wellsHasher.finalize(),
+                    boundsW: Int(bounds.width.rounded()),
+                    boundsH: Int(bounds.height.rounded())
+                )
+                if cachedRecommendedKey != recKey {
+                    cachedRecommendedKey = recKey
+                    cachedRecommendedTrajectory = world.recommendedSlingshotTrajectory(
+                        bounds: bounds,
+                        gravityScale: CGFloat(settings.star.clamped.gravityScale)
+                    )
+                }
+                activeRecommended = cachedRecommendedTrajectory
+                staticState.recommendedTrajectory = activeRecommended
+            }
+        }
+        stage.staticOverlayView.update(state: staticState)
+
+        // 2. Trails overlay (revision-gated and throttled to <= 30 Hz)
+        let nowMedia = CACurrentMediaTime()
+        let showTrails = settings.star.showOrbitTrails
+        if !showTrails || (nowMedia - lastTrailsRenderTime) >= (1.0 / 30.0) {
+            lastTrailsRenderTime = nowMedia
+            stage.trailsOverlayView.update(
+                stageOrigin: stageOrigin,
+                showTrails: showTrails,
+                revision: world.trailRevision
+            ) {
+                world.bodies.map {
+                    StarStageOverlaySnapshotTypes.TrailSnapshot(id: $0.id, accentHex: $0.accentHex, points: $0.trail)
+                }
+            }
+        }
+
+        // 3. Interactive overlay (focus ring, rubber-band tether, cached trajectory prediction, off-screen chevrons)
+        var interactiveState = StarInteractiveOverlayView.State()
+        interactiveState.stageOrigin = stageOrigin
+
+        if slingshotEnabled {
+            let insetBounds = bounds.insetBy(dx: 18.0, dy: 18.0)
+            let cx = bounds.midX
+            let cy = bounds.midY
+            var indicators: [StarStageOverlaySnapshotTypes.OffScreenIndicatorSnapshot] = []
+            var distances: [StarStageOverlaySnapshotTypes.FlightDistanceSnapshot] = []
+            for body in world.bodies where !body.isPrimary && (body.slingshotState == .free || body.slingshotState == .returning) {
+                let distText = body.flightDistancePt >= 1.0
+                    ? StarPhysicsTuning.formatDistanceKm(body.flightDistancePt)
+                    : ""
+                if bounds.contains(body.position) {
+                    if !distText.isEmpty {
+                        let qx = (body.position.x * 2.0).rounded() * 0.5
+                        let qy = (body.position.y * 2.0).rounded() * 0.5
+                        distances.append(
+                            StarStageOverlaySnapshotTypes.FlightDistanceSnapshot(
+                                id: body.id,
+                                center: CGPoint(x: qx, y: qy),
+                                radius: body.radius,
+                                distanceKmText: distText,
+                                accentHex: body.accentHex,
+                                isReturning: body.slingshotState == .returning
+                            )
+                        )
+                    }
+                } else if !body.isStagedInSlingshot {
+                    let dx = body.position.x - cx
+                    let dy = body.position.y - cy
+                    let halfW = max(insetBounds.width * 0.5, 1.0)
+                    let halfH = max(insetBounds.height * 0.5, 1.0)
+                    let sx = abs(dx) > 1e-4 ? halfW / abs(dx) : .infinity
+                    let sy = abs(dy) > 1e-4 ? halfH / abs(dy) : .infinity
+                    let t = min(sx, sy)
+                    let edgePt = CGPoint(
+                        x: min(max(cx + dx * t, insetBounds.minX), insetBounds.maxX),
+                        y: min(max(cy + dy * t, insetBounds.minY), insetBounds.maxY)
+                    )
+                    let outDx = body.position.x < bounds.minX ? bounds.minX - body.position.x : (body.position.x > bounds.maxX ? body.position.x - bounds.maxX : 0)
+                    let outDy = body.position.y < bounds.minY ? bounds.minY - body.position.y : (body.position.y > bounds.maxY ? body.position.y - bounds.maxY : 0)
+                    indicators.append(
+                        StarStageOverlaySnapshotTypes.OffScreenIndicatorSnapshot(
+                            id: body.id,
+                            edgePoint: edgePt,
+                            direction: CGVector(dx: dx, dy: dy),
+                            accentHex: body.accentHex,
+                            offScreenDistance: hypot(outDx, outDy),
+                            distanceKmText: distText
+                        )
+                    )
+                }
+            }
+            interactiveState.offScreenIndicators = indicators
+            interactiveState.flightDistances = distances
         }
 
         if let focusID = activeDragID ?? hoveredID, let body = world.body(id: focusID) {
-            overlay.focusRing = StarStageOverlayView.FocusRingSnapshot(
+            interactiveState.focusRing = StarStageOverlaySnapshotTypes.FocusRingSnapshot(
                 center: body.position,
                 radius: body.radius,
                 mass: body.mass,
                 accentHex: body.accentHex
             )
-            if activeSystemDragID == nil && body.isDragging && hypot(body.pointerVelocity.dx, body.pointerVelocity.dy) > 25.0 {
-                overlay.predictedPath = world.predictTrajectory(
+            if slingshotEnabled && body.isDragging && !body.isPrimary {
+                if (body.slingshotState == .ready || body.slingshotState == .advancing),
+                   let rec = activeRecommended,
+                   hypot(body.position.x - rec.suggestedPullPoint.x, body.position.y - rec.suggestedPullPoint.y) <= 26.0 {
+                    interactiveState.recommendedPullMatchedPoint = rec.suggestedPullPoint
+                }
+                if let origin = world.dragOriginByID[focusID],
+                   hypot(origin.x - body.position.x, origin.y - body.position.y) >= 14.0 {
+                    interactiveState.slingshotAim = StarStageOverlaySnapshotTypes.SlingshotAimSnapshot(
+                        origin: origin,
+                        current: body.position,
+                        accentHex: body.accentHex
+                    )
+                }
+                let launchVel = world.slingshotLaunchVelocity(for: focusID)
+                if hypot(launchVel.dx, launchVel.dy) > 25.0 {
+                    var hasher = Hasher()
+                    for w in world.bodies where w.isPrimary {
+                        hasher.combine(Int(w.position.x.rounded()))
+                        hasher.combine(Int(w.position.y.rounded()))
+                        hasher.combine(Int(w.mass.rounded()))
+                    }
+                    let key = PredictedPathCacheKey(
+                        id: focusID,
+                        posX: Int(body.position.x.rounded()),
+                        posY: Int(body.position.y.rounded()),
+                        velX: Int(launchVel.dx.rounded()),
+                        velY: Int(launchVel.dy.rounded()),
+                        gravityQ: Int((settings.star.clamped.gravityScale * 100.0).rounded()),
+                        wellsHash: hasher.finalize()
+                    )
+                    if cachedPredictedKey != key {
+                        cachedPredictedKey = key
+                        cachedPredictedPath = world.predictTrajectory(
+                            for: focusID,
+                            steps: 72,
+                            dt: 1.0 / 30.0,
+                            bounds: bounds,
+                            gravityScale: CGFloat(settings.star.clamped.gravityScale),
+                            tidalCircularization: 0.0,
+                            slingshotMode: true
+                        )
+                    }
+                    interactiveState.predictedPath = cachedPredictedPath
+                    interactiveState.predictedAccentHex = body.accentHex
+                } else {
+                    cachedPredictedKey = nil
+                    cachedPredictedPath = []
+                }
+            } else if activeSystemDragID == nil && !slingshotEnabled && body.isDragging && hypot(body.pointerVelocity.dx, body.pointerVelocity.dy) > 25.0 {
+                interactiveState.predictedPath = world.predictTrajectory(
                     for: focusID,
                     steps: 44,
                     dt: 1.0 / 30.0,
@@ -915,25 +1268,54 @@ final class StarDesktopController: NSObject, ObservableObject {
                     gravityScale: CGFloat(settings.star.clamped.gravityScale),
                     tidalCircularization: CGFloat(settings.star.clamped.tidalCircularization)
                 )
-                overlay.predictedAccentHex = body.accentHex
-            } else {
-                overlay.predictedPath = []
+                interactiveState.predictedAccentHex = body.accentHex
             }
         } else {
-            overlay.focusRing = nil
-            overlay.predictedPath = []
+            cachedPredictedKey = nil
+            cachedPredictedPath = []
         }
 
-        overlay.needsDisplay = true
+        // 4. Plain GPU-composited CALayer dot pool for lightweight explosion particles only
+        stage.particleOverlayView.update(stageOrigin: stageOrigin, particles: world.debris)
+
+        let isNonEmpty = interactiveState.focusRing != nil
+            || !interactiveState.predictedPath.isEmpty
+            || interactiveState.slingshotAim != nil
+            || !interactiveState.offScreenIndicators.isEmpty
+            || !interactiveState.flightDistances.isEmpty
+            || interactiveState.recommendedPullMatchedPoint != nil
+        let shouldPushInteractive = activeDragID != nil
+            || isDraggingLaunchpad
+            || hoveredID != nil
+            || (!isNonEmpty && lastInteractiveWasNonEmpty)
+            || (nowMedia - lastInteractiveRenderTime) >= (1.0 / 60.0)
+        if shouldPushInteractive {
+            lastInteractiveRenderTime = nowMedia
+            lastInteractiveWasNonEmpty = isNonEmpty
+            stage.interactiveOverlayView.update(state: interactiveState)
+        }
     }
 
     // MARK: Mouse Pass-Through & Monitors
 
     private func installMouseMonitors() {
         guard globalMouseMonitor == nil, localMouseMonitor == nil else { return }
-        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.refreshHoverAndPassThrough()
+        globalMouseMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged, .leftMouseUp]) { [weak self] event in
+            if event.type == .leftMouseUp {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if self.isDraggingLaunchpad || self.activeDragID != nil {
+                        self.handleMouseUp(event: event)
+                    }
+                }
+                return
+            }
+            guard let self, !self.pendingHoverRefresh else { return }
+            self.pendingHoverRefresh = true
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.pendingHoverRefresh = false
+                self.refreshHoverAndPassThrough()
             }
         }
         localMouseMonitor = NSEvent.addLocalMonitorForEvents(matching: [.mouseMoved, .leftMouseDragged]) { [weak self] event in
@@ -951,13 +1333,38 @@ final class StarDesktopController: NSObject, ObservableObject {
             NSEvent.removeMonitor(localMouseMonitor)
             self.localMouseMonitor = nil
         }
+        pendingHoverRefresh = false
+    }
+
+    func hitTestLaunchpadHandle(atStagePoint stagePoint: NSPoint, modifiers: NSEvent.ModifierFlags) -> Bool {
+        guard settingsStore.settings.star.slingshotModeEnabled, !world.bodies.isEmpty else { return false }
+        let bounds = desktopBounds
+        let stageOrigin = stageFrame(for: bounds).origin
+        let screenPt = CGPoint(x: stagePoint.x + stageOrigin.x, y: stagePoint.y + stageOrigin.y)
+        let layout = world.slingshotQueueSlotPositions(bounds: bounds)
+        let handleRect = SlingshotLaunchpadGeometry.handleRect(
+            launchPoint: layout.launchPoint,
+            readyRadius: layout.readyRadius,
+            bounds: bounds
+        )
+        if handleRect.insetBy(dx: -5.0, dy: -5.0).contains(screenPt) {
+            return true
+        }
+        let hasReadyBody = world.bodies.contains { $0.slingshotState == .ready }
+        if !hasReadyBody || modifiers.contains(.option) {
+            let ringR = SlingshotLaunchpadGeometry.ringRadius(for: layout.readyRadius)
+            if hypot(screenPt.x - layout.launchPoint.x, screenPt.y - layout.launchPoint.y) <= (ringR + 6.0) {
+                return true
+            }
+        }
+        return false
     }
 
     func refreshHoverAndPassThrough() {
         guard let panel = stagePanel, let stage = stageView else { return }
-        if activeDragID != nil {
+        if isDraggingLaunchpad || activeDragID != nil {
             if panel.ignoresMouseEvents { panel.ignoresMouseEvents = false }
-            updateHoveredID(activeDragID)
+            if activeDragID != nil { updateHoveredID(activeDragID) }
             return
         }
         let cursor = cursorLocationProvider()
@@ -965,10 +1372,19 @@ final class StarDesktopController: NSObject, ObservableObject {
             NSPoint(x: cursor.x - panel.frame.origin.x, y: cursor.y - panel.frame.origin.y),
             from: nil
         )
-        let hit = stage.topStarItem(at: stagePt)
-        let shouldIgnore = (hit == nil)
+        let hitLaunchpad = hitTestLaunchpadHandle(atStagePoint: stagePt, modifiers: NSEvent.modifierFlags)
+        let hit = hitLaunchpad ? nil : stage.topStarItem(at: stagePt)
+        let shouldIgnore = (!hitLaunchpad && hit == nil)
         if panel.ignoresMouseEvents != shouldIgnore {
             panel.ignoresMouseEvents = shouldIgnore
+        }
+        if isHoveringLaunchpad != hitLaunchpad {
+            isHoveringLaunchpad = hitLaunchpad
+            if hitLaunchpad {
+                NSCursor.openHand.set()
+            } else if hit == nil {
+                NSCursor.arrow.set()
+            }
         }
         updateHoveredID(hit?.entryID)
     }
@@ -977,8 +1393,8 @@ final class StarDesktopController: NSObject, ObservableObject {
         guard hoveredID != newID else { return }
         let oldID = hoveredID
         hoveredID = newID
-        if activeDragID == nil {
-            if newID != nil { NSCursor.openHand.set() }
+        if activeDragID == nil && !isDraggingLaunchpad {
+            if newID != nil || isHoveringLaunchpad { NSCursor.openHand.set() }
             else if oldID != nil { NSCursor.arrow.set() }
         }
         let settings = settingsStore.settings
@@ -991,9 +1407,24 @@ final class StarDesktopController: NSObject, ObservableObject {
 
     // MARK: Mouse Interactions
 
+    func handleLaunchpadMouseDown(event: NSEvent) {
+        dismissDetailCard()
+        isDraggingLaunchpad = true
+        activeDragID = nil
+        activeSystemDragID = nil
+        if let panel = stagePanel, panel.ignoresMouseEvents { panel.ignoresMouseEvents = false }
+        NSCursor.closedHand.set()
+        let cursor = cursorLocationProvider()
+        let lp = world.resolvedSlingshotLaunchPoint(in: desktopBounds)
+        launchpadDragOffset = CGSize(width: lp.x - cursor.x, height: lp.y - cursor.y)
+        ensureSimulationRunning()
+    }
+
     func handleMouseDown(entryID: String, event: NSEvent) {
         guard let body = world.body(id: entryID) else { return }
+        isDraggingLaunchpad = false
         activeDragID = entryID
+        lastDraggedCursor = nil
         if let panel = stagePanel, panel.ignoresMouseEvents { panel.ignoresMouseEvents = false }
         NSCursor.closedHand.set()
 
@@ -1003,7 +1434,7 @@ final class StarDesktopController: NSObject, ObservableObject {
         dragStartTime = CACurrentMediaTime()
         dragStartCursor = cursor
 
-        if settingsStore.settings.star.multiSystemEnabled {
+        if !settingsStore.settings.star.slingshotModeEnabled && settingsStore.settings.star.multiSystemEnabled {
             activeSystemDragID = body.systemID
             lastSystemDragCursor = cursor
         } else {
@@ -1018,6 +1449,13 @@ final class StarDesktopController: NSObject, ObservableObject {
     }
 
     func handleMouseDragged(event: NSEvent) {
+        if isDraggingLaunchpad {
+            let cursor = cursorLocationProvider()
+            let target = CGPoint(x: cursor.x + launchpadDragOffset.width, y: cursor.y + launchpadDragOffset.height)
+            world.setSlingshotLaunchPoint(target, bounds: desktopBounds, snapReadyBody: true)
+            ensureSimulationRunning()
+            return
+        }
         guard let id = activeDragID else { return }
         let cursor = cursorLocationProvider()
         let cursorTravel = hypot(cursor.x - dragStartCursor.x, cursor.y - dragStartCursor.y)
@@ -1042,10 +1480,20 @@ final class StarDesktopController: NSObject, ObservableObject {
         let clamped = clampCenter(rawCenter, radius: body.radius, bounds: desktopBounds)
         dragAccumulatedTravel += hypot(clamped.x - body.position.x, clamped.y - body.position.y)
         world.drag(id: id, to: clamped, time: CACurrentMediaTime())
+        lastDraggedCursor = cursor
         ensureSimulationRunning()
     }
 
     func handleMouseUp(event: NSEvent) {
+        if isDraggingLaunchpad {
+            isDraggingLaunchpad = false
+            savedSlingshotLaunchPoint = world.slingshotLaunchPoint
+            Self.persistSavedSlingshotLaunchPoint(savedSlingshotLaunchPoint)
+            NSCursor.openHand.set()
+            refreshHoverAndPassThrough()
+            ensureSimulationRunning()
+            return
+        }
         guard let id = activeDragID else {
             activeSystemDragID = nil
             refreshHoverAndPassThrough()
@@ -1063,9 +1511,10 @@ final class StarDesktopController: NSObject, ObservableObject {
                 Self.persistSavedSystemCenters(savedSystemCenters)
             }
         } else if let body = world.body(id: id), body.isDragging {
-            world.endDrag(id: id, time: now)
+            world.endDrag(id: id, time: now, slingshotMode: settingsStore.settings.star.slingshotModeEnabled)
         }
         activeDragID = nil
+        lastDraggedCursor = nil
 
         if event.clickCount >= 2 && dragAccumulatedTravel < 6.0 && cursorTravel < 6.0 {
             dismissDetailCard()
@@ -1268,7 +1717,7 @@ final class StarDesktopController: NSObject, ObservableObject {
             NSPoint(x: screenPoint.x - panel.frame.origin.x, y: screenPoint.y - panel.frame.origin.y),
             from: nil
         )
-        return stage.topStarItem(at: pt) != nil
+        return stage.topStarItem(at: pt) != nil || hitTestLaunchpadHandle(atStagePoint: pt, modifiers: NSEvent.modifierFlags)
     }
 
     // MARK: Context Menu
@@ -1335,8 +1784,19 @@ final class StarDesktopController: NSObject, ObservableObject {
 
         menu.addItem(.separator())
 
+        if settingsStore.settings.star.slingshotModeEnabled {
+            let reloadItem = NSMenuItem(
+                title: "Reload Launch Queue",
+                action: #selector(menuReloadSlingshotQueue(_:)),
+                keyEquivalent: ""
+            )
+            reloadItem.target = self
+            reloadItem.image = NSImage(systemSymbolName: "arrow.uturn.backward.circle", accessibilityDescription: nil)
+            menu.addItem(reloadItem)
+        }
+
         let reorbitItem = NSMenuItem(
-            title: "Re-establish Stable Orbits",
+            title: settingsStore.settings.star.slingshotModeEnabled ? "Reset Slingshot Arena" : "Re-establish Stable Orbits",
             action: #selector(menuReorbit(_:)),
             keyEquivalent: ""
         )
@@ -1352,6 +1812,15 @@ final class StarDesktopController: NSObject, ObservableObject {
         multiItem.target = self
         multiItem.state = settingsStore.settings.star.multiSystemEnabled ? .on : .off
         menu.addItem(multiItem)
+
+        let slingshotItem = NSMenuItem(
+            title: "Gravity Slingshot Mode",
+            action: #selector(menuToggleSlingshotMode(_:)),
+            keyEquivalent: ""
+        )
+        slingshotItem.target = self
+        slingshotItem.state = settingsStore.settings.star.slingshotModeEnabled ? .on : .off
+        menu.addItem(slingshotItem)
 
         let groupSubmenu = NSMenu()
         for grouping in StarSystemGrouping.allCases {
@@ -1378,6 +1847,15 @@ final class StarDesktopController: NSObject, ObservableObject {
         trailsItem.target = self
         trailsItem.state = settingsStore.settings.star.showOrbitTrails ? .on : .off
         menu.addItem(trailsItem)
+
+        let explosionsItem = NSMenuItem(
+            title: "Collision Explosion Particles",
+            action: #selector(menuToggleCollisionExplosions(_:)),
+            keyEquivalent: ""
+        )
+        explosionsItem.target = self
+        explosionsItem.state = settingsStore.settings.star.collisionExplosionsEnabled ? .on : .off
+        menu.addItem(explosionsItem)
 
         let floatItem = NSMenuItem(
             title: "Float Above Windows",
@@ -1449,12 +1927,38 @@ final class StarDesktopController: NSObject, ObservableObject {
         store.setCelestialType(pair[0], type: selected)
     }
 
+    @objc private func menuReloadSlingshotQueue(_ sender: NSMenuItem) {
+        dismissDetailCard()
+        guard settingsStore.settings.star.slingshotModeEnabled else { return }
+        world.reloadSlingshotQueue(bounds: desktopBounds)
+        previousPositionsByID.removeAll(keepingCapacity: true)
+        cachedPredictedKey = nil
+        cachedPredictedPath = []
+        cachedRecommendedKey = nil
+        cachedRecommendedTrajectory = nil
+        ensureSimulationRunning()
+    }
+
     @objc private func menuReorbit(_ sender: NSMenuItem) {
         rearrangeStableOrbits()
     }
 
     @objc private func menuToggleMultiSystem(_ sender: NSMenuItem) {
-        settingsStore.update { $0.star.multiSystemEnabled.toggle() }
+        settingsStore.update {
+            $0.star.multiSystemEnabled.toggle()
+            if $0.star.multiSystemEnabled {
+                $0.star.slingshotModeEnabled = false
+            }
+        }
+    }
+
+    @objc private func menuToggleSlingshotMode(_ sender: NSMenuItem) {
+        settingsStore.update {
+            $0.star.slingshotModeEnabled.toggle()
+            if $0.star.slingshotModeEnabled {
+                $0.star.multiSystemEnabled = false
+            }
+        }
     }
 
     @objc private func menuSelectGrouping(_ sender: NSMenuItem) {
@@ -1483,8 +1987,27 @@ final class StarDesktopController: NSObject, ObservableObject {
         UserDefaults.standard.set(serialized, forKey: savedSystemCentersKey)
     }
 
+    private static func loadSavedSlingshotLaunchPoint() -> CGPoint? {
+        guard let coords = UserDefaults.standard.array(forKey: savedSlingshotLaunchPointKey) as? [Double],
+              coords.count == 2,
+              coords[0].isFinite, coords[1].isFinite else { return nil }
+        return CGPoint(x: coords[0], y: coords[1])
+    }
+
+    private static func persistSavedSlingshotLaunchPoint(_ point: CGPoint?) {
+        if let point {
+            UserDefaults.standard.set([Double(point.x), Double(point.y)], forKey: savedSlingshotLaunchPointKey)
+        } else {
+            UserDefaults.standard.removeObject(forKey: savedSlingshotLaunchPointKey)
+        }
+    }
+
     @objc private func menuToggleTrails(_ sender: NSMenuItem) {
         settingsStore.update { $0.star.showOrbitTrails.toggle() }
+    }
+
+    @objc private func menuToggleCollisionExplosions(_ sender: NSMenuItem) {
+        settingsStore.update { $0.star.collisionExplosionsEnabled.toggle() }
     }
 
     @objc private func menuToggleFloat(_ sender: NSMenuItem) {

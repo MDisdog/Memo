@@ -756,6 +756,14 @@ final class StickyStateStore: ObservableObject {
     }
 }
 
+enum StickyResizeEdge: Equatable {
+    case left
+    case right
+    case bottom
+    case bottomLeft
+    case bottomRight
+}
+
 // MARK: - Sticky Layout & Snapping Geometry
 
 enum StickyLayoutGeometry {
@@ -767,6 +775,73 @@ enum StickyLayoutGeometry {
     static let maxHeight: CGFloat = 700.0
     static let edgeMargin: CGFloat = 16.0
     static let snapThreshold: CGFloat = 12.0
+    static let dragStartThreshold: CGFloat = 3.5
+
+    static func resolvedScreenBounds(
+        for cardFrame: CGRect,
+        screenFrames: [(frame: CGRect, visibleFrame: CGRect)],
+        fallback: CGRect
+    ) -> CGRect {
+        let center = CGPoint(x: cardFrame.midX, y: cardFrame.midY)
+        if let containing = screenFrames.first(where: { $0.frame.contains(center) }) {
+            return containing.visibleFrame
+        }
+        var bestBounds: CGRect?
+        var bestArea: CGFloat = 0
+        for screen in screenFrames {
+            let intersection = screen.visibleFrame.intersection(cardFrame)
+            guard !intersection.isNull, !intersection.isEmpty else { continue }
+            let area = intersection.width * intersection.height
+            if area > bestArea {
+                bestArea = area
+                bestBounds = screen.visibleFrame
+            }
+        }
+        return bestBounds ?? fallback
+    }
+
+    static func settledDropFrame(
+        droppedFrame: CGRect,
+        startFrame: CGRect,
+        bounds: CGRect,
+        otherFrames: [CGRect],
+        isCollapsed: Bool,
+        snapEnabled: Bool,
+        optionBypass: Bool,
+        minMoveDistance: CGFloat = 1.0,
+        snapThreshold: CGFloat = 12.0,
+        neighborProximity: CGFloat = 120.0
+    ) -> (frame: CGRect, didMove: Bool, didSnap: Bool) {
+        let moved = hypot(
+            droppedFrame.origin.x - startFrame.origin.x,
+            droppedFrame.origin.y - startFrame.origin.y
+        )
+        if moved < minMoveDistance {
+            return (startFrame, false, false)
+        }
+        let clamped = clampedFrame(droppedFrame, in: bounds, isCollapsed: isCollapsed)
+        guard snapEnabled && !optionBypass else {
+            return (clamped, true, false)
+        }
+        let result = magneticSnappedOrigin(
+            proposedOrigin: clamped.origin,
+            size: clamped.size,
+            bounds: bounds,
+            otherFrames: otherFrames,
+            activeSnapX: nil,
+            activeSnapY: nil,
+            engageThreshold: snapThreshold,
+            releaseThreshold: snapThreshold,
+            neighborProximity: neighborProximity
+        )
+        let finalFrame = clampedFrame(
+            CGRect(origin: result.origin, size: clamped.size),
+            in: bounds,
+            isCollapsed: isCollapsed
+        )
+        let didSnap = (result.snappedX != nil || result.snappedY != nil)
+        return (finalFrame, true, didSnap)
+    }
 
     static func clampedFrame(_ rect: CGRect, in bounds: CGRect, isCollapsed: Bool) -> CGRect {
         let clampedW = min(max(rect.width, minWidth), min(maxWidth, max(bounds.width, minWidth)))
@@ -792,15 +867,48 @@ enum StickyLayoutGeometry {
         screenDelta: CGSize,
         bounds: CGRect
     ) -> CGRect {
-        let maxW = min(maxWidth, max(minWidth, bounds.maxX - startFrame.minX))
-        let newW = min(max(startFrame.width + screenDelta.width, minWidth), maxW)
+        resizedFrame(from: startFrame, screenDelta: screenDelta, edge: .bottomRight, bounds: bounds)
+    }
 
-        let maxH = min(maxHeight, max(minHeight, startFrame.maxY - bounds.minY))
-        let newH = min(max(startFrame.height - screenDelta.height, minHeight), maxH)
+    /// Computes a resized sticky frame from the given edge or bottom corner while keeping the
+    /// opposite horizontal edge and top edge (`maxY`) strictly anchored.
+    static func resizedFrame(
+        from startFrame: CGRect,
+        screenDelta: CGSize,
+        edge: StickyResizeEdge,
+        bounds: CGRect
+    ) -> CGRect {
+        let newW: CGFloat
+        let newMinX: CGFloat
+        switch edge {
+        case .right, .bottomRight:
+            let maxW = min(maxWidth, max(minWidth, bounds.maxX - startFrame.minX))
+            newW = min(max(startFrame.width + screenDelta.width, minWidth), maxW)
+            newMinX = startFrame.minX
+        case .left, .bottomLeft:
+            let maxW = min(maxWidth, max(minWidth, startFrame.maxX - bounds.minX))
+            newW = min(max(startFrame.width - screenDelta.width, minWidth), maxW)
+            newMinX = startFrame.maxX - newW
+        case .bottom:
+            newW = startFrame.width
+            newMinX = startFrame.minX
+        }
+
+        let newH: CGFloat
+        let newMinY: CGFloat
+        switch edge {
+        case .bottom, .bottomLeft, .bottomRight:
+            let maxH = min(maxHeight, max(minHeight, startFrame.maxY - bounds.minY))
+            newH = min(max(startFrame.height - screenDelta.height, minHeight), maxH)
+            newMinY = startFrame.maxY - newH
+        case .left, .right:
+            newH = startFrame.height
+            newMinY = startFrame.minY
+        }
 
         return CGRect(
-            x: startFrame.minX,
-            y: startFrame.maxY - newH,
+            x: newMinX,
+            y: newMinY,
             width: newW,
             height: newH
         )

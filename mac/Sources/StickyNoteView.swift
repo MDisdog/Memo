@@ -12,10 +12,11 @@ final class StickyNoteViewModel: ObservableObject {
     @Published var isEditingNotes: Bool = false
     var isInteracting: Bool = false
 
-    var onDragStart: (() -> Void)?
-    var onDragDelta: ((CGSize) -> Void)?
-    var onDragEnd: (() -> Void)?
-    var onResizeStart: (() -> Void)?
+    var onDragStart: ((CGPoint) -> Void)?
+    var onDragMove: ((CGPoint) -> Void)?
+    var onDragEnd: ((CGPoint) -> Void)?
+    var onBringToFront: (() -> Void)?
+    var onResizeStart: ((StickyResizeEdge) -> Void)?
     var onResizeDelta: ((CGSize) -> Void)?
     var onResizeEnd: (() -> Void)?
     var onDoubleClickHeader: (() -> Void)?
@@ -47,15 +48,48 @@ final class StickyNoteViewModel: ObservableObject {
 
 // MARK: - Translucent Frosted Backdrop (AppKit NSVisualEffectView)
 
+private final class MaskingVisualEffectView: NSVisualEffectView {
+    var appliedRadiusKey: Int = -1
+}
+
 struct StickyVisualEffectView: NSViewRepresentable {
     let isLightBackground: Bool
+    let cornerRadius: CGFloat
+
+    private static var maskCache: [Int: NSImage] = [:]
+
+    private static func roundedMaskImage(cornerRadius: CGFloat) -> (key: Int, image: NSImage) {
+        let clamped = max(cornerRadius, 0)
+        let key = Int((clamped * 2).rounded())
+        if let cached = maskCache[key] {
+            return (key, cached)
+        }
+        let r = CGFloat(key) * 0.5
+        let dim = max(ceil(r) * 2.0 + 2.0, 4.0)
+        let size = NSSize(width: dim, height: dim)
+        let image = NSImage(size: size, flipped: false) { rect in
+            NSColor.black.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r).fill()
+            return true
+        }
+        image.capInsets = NSEdgeInsets(top: r, left: r, bottom: r, right: r)
+        image.resizingMode = .stretch
+        if maskCache.count > 32 {
+            maskCache.removeAll()
+        }
+        maskCache[key] = image
+        return (key, image)
+    }
 
     func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
+        let view = MaskingVisualEffectView()
         view.blendingMode = .behindWindow
         view.state = .active
         view.material = .hudWindow
         view.appearance = NSAppearance(named: isLightBackground ? .aqua : .darkAqua)
+        let mask = Self.roundedMaskImage(cornerRadius: cornerRadius)
+        view.maskImage = mask.image
+        view.appliedRadiusKey = mask.key
         return view
     }
 
@@ -70,6 +104,15 @@ struct StickyVisualEffectView: NSViewRepresentable {
         if nsView.appearance?.name != desiredAppearanceName {
             nsView.appearance = NSAppearance(named: desiredAppearanceName)
         }
+        if let masking = nsView as? MaskingVisualEffectView {
+            let clamped = max(cornerRadius, 0)
+            let desiredKey = Int((clamped * 2).rounded())
+            if masking.appliedRadiusKey != desiredKey {
+                let mask = Self.roundedMaskImage(cornerRadius: cornerRadius)
+                masking.maskImage = mask.image
+                masking.appliedRadiusKey = mask.key
+            }
+        }
     }
 }
 
@@ -80,9 +123,13 @@ struct StickyEditableTextView: NSViewRepresentable {
     let font: NSFont
     let textColor: NSColor
     let isEditing: Bool
+    var isLocked: Bool = false
     var onEditingChanged: ((Bool) -> Void)?
     var onCommit: ((String) -> Void)?
     var onRequestKeyWindow: (() -> Void)?
+    var onDragStart: ((CGPoint) -> Void)?
+    var onDragMove: ((CGPoint) -> Void)?
+    var onDragEnd: ((CGPoint) -> Void)?
     var registerFlushHook: ((@escaping () -> String?) -> Void)?
 
     func makeCoordinator() -> Coordinator {
@@ -100,7 +147,11 @@ struct StickyEditableTextView: NSViewRepresentable {
 
         let textView = KeyRequestingStickyTextView()
         textView.delegate = context.coordinator
+        textView.isLocked = isLocked
         textView.onRequestKeyWindow = onRequestKeyWindow
+        textView.onDragStart = onDragStart
+        textView.onDragMove = onDragMove
+        textView.onDragEnd = onDragEnd
         textView.drawsBackground = false
         textView.backgroundColor = .clear
         textView.isRichText = false
@@ -133,7 +184,11 @@ struct StickyEditableTextView: NSViewRepresentable {
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
         guard let textView = scrollView.documentView as? KeyRequestingStickyTextView else { return }
+        textView.isLocked = isLocked
         textView.onRequestKeyWindow = onRequestKeyWindow
+        textView.onDragStart = onDragStart
+        textView.onDragMove = onDragMove
+        textView.onDragEnd = onDragEnd
 
         if textView.font != font {
             textView.font = font
@@ -180,16 +235,91 @@ struct StickyEditableTextView: NSViewRepresentable {
 }
 
 private final class KeyRequestingStickyTextView: NSTextView {
+    var isLocked = false
     var onRequestKeyWindow: (() -> Void)?
+    var onDragStart: ((CGPoint) -> Void)?
+    var onDragMove: ((CGPoint) -> Void)?
+    var onDragEnd: ((CGPoint) -> Void)?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
     }
 
     override func mouseDown(with event: NSEvent) {
-        onRequestKeyWindow?()
-        window?.makeFirstResponder(self)
-        super.mouseDown(with: event)
+        if isLocked
+            || event.clickCount >= 2
+            || event.modifierFlags.contains(.control)
+            || event.modifierFlags.contains(.shift) {
+            onRequestKeyWindow?()
+            window?.makeFirstResponder(self)
+            super.mouseDown(with: event)
+            return
+        }
+
+        let isActivelyEditing = (window?.isKeyWindow == true && window?.firstResponder === self)
+        let localPoint = convert(event.locationInWindow, from: nil)
+        let isInEmptySpaceBelowText: Bool
+        if string.isEmpty {
+            isInEmptySpaceBelowText = true
+        } else if let layoutManager, let textContainer {
+            let usedRect = layoutManager.usedRect(for: textContainer)
+            isInEmptySpaceBelowText = localPoint.y > usedRect.maxY + textContainerOrigin.y + 18.0
+        } else {
+            isInEmptySpaceBelowText = false
+        }
+
+        if isActivelyEditing && !isInEmptySpaceBelowText {
+            super.mouseDown(with: event)
+            return
+        }
+
+        guard let win = window else {
+            super.mouseDown(with: event)
+            return
+        }
+
+        let startScreenPoint = NSEvent.mouseLocation
+        let threshold: CGFloat = 4.0
+        var didStartDrag = false
+
+        win.trackEvents(
+            matching: [.leftMouseDragged, .leftMouseUp],
+            timeout: NSEvent.foreverDuration,
+            mode: .eventTracking
+        ) { [weak self] tracked, stop in
+            guard let self, let tracked else {
+                stop.pointee = true
+                return
+            }
+            switch tracked.type {
+            case .leftMouseDragged:
+                let current = NSEvent.mouseLocation
+                if !didStartDrag {
+                    if hypot(current.x - startScreenPoint.x, current.y - startScreenPoint.y) >= threshold {
+                        didStartDrag = true
+                        self.onDragStart?(current)
+                    }
+                } else {
+                    self.onDragMove?(current)
+                }
+            case .leftMouseUp:
+                if didStartDrag {
+                    self.onDragEnd?(NSEvent.mouseLocation)
+                }
+                stop.pointee = true
+            default:
+                break
+            }
+        }
+
+        if !didStartDrag {
+            onRequestKeyWindow?()
+            win.makeFirstResponder(self)
+            let rawIndex = characterIndexForInsertion(at: localPoint)
+            let length = (string as NSString).length
+            let clampedIdx = min(max(rawIndex, 0), length)
+            setSelectedRange(NSRange(location: clampedIdx, length: 0))
+        }
     }
 }
 
@@ -199,9 +329,10 @@ struct StickyDragInteractionView: NSViewRepresentable {
     let isLocked: Bool
     var showHandCursor: Bool = true
     var allowDoubleClick: Bool = true
-    let onDragStart: () -> Void
-    let onDragDelta: (CGSize) -> Void
-    let onDragEnd: () -> Void
+    let onDragStart: (CGPoint) -> Void
+    let onDragMove: (CGPoint) -> Void
+    let onDragEnd: (CGPoint) -> Void
+    let onBringToFront: () -> Void
     let onDoubleClick: () -> Void
     let onContextMenu: (NSEvent) -> Void
 
@@ -220,60 +351,46 @@ struct StickyDragInteractionView: NSViewRepresentable {
         view.showHandCursor = showHandCursor
         view.allowDoubleClick = allowDoubleClick
         view.onDragStart = onDragStart
-        view.onDragDelta = onDragDelta
+        view.onDragMove = onDragMove
         view.onDragEnd = onDragEnd
+        view.onBringToFront = onBringToFront
         view.onDoubleClick = onDoubleClick
         view.onContextMenu = onContextMenu
     }
 }
 
 final class StickyDragNSView: NSView {
-    var isLocked = false
-    var showHandCursor = true
+    var isLocked = false {
+        didSet {
+            if oldValue != isLocked {
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+    }
+    var showHandCursor = true {
+        didSet {
+            if oldValue != showHandCursor {
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+    }
     var allowDoubleClick = true
-    var onDragStart: (() -> Void)?
-    var onDragDelta: ((CGSize) -> Void)?
-    var onDragEnd: (() -> Void)?
+    var onDragStart: ((CGPoint) -> Void)?
+    var onDragMove: ((CGPoint) -> Void)?
+    var onDragEnd: ((CGPoint) -> Void)?
+    var onBringToFront: (() -> Void)?
     var onDoubleClick: (() -> Void)?
     var onContextMenu: ((NSEvent) -> Void)?
-
-    private var dragStartScreenPoint: NSPoint?
-    private var didDrag = false
-    private var trackingArea: NSTrackingArea?
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea {
-            removeTrackingArea(trackingArea)
-        }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
-    }
-
-    override func cursorUpdate(with event: NSEvent) {
+    override func resetCursorRects() {
+        super.resetCursorRects()
         if !isLocked && showHandCursor {
-            NSCursor.openHand.set()
-        } else {
-            NSCursor.arrow.set()
+            addCursorRect(bounds, cursor: .openHand)
         }
-    }
-
-    override func mouseEntered(with event: NSEvent) {
-        if !isLocked && showHandCursor { NSCursor.openHand.set() }
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        if showHandCursor { NSCursor.arrow.set() }
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -285,15 +402,20 @@ final class StickyDragNSView: NSView {
             onDoubleClick?()
             return
         }
-        guard !isLocked else { return }
-        let start = NSEvent.mouseLocation
-        dragStartScreenPoint = start
-        didDrag = false
-        NSCursor.closedHand.set()
-        onDragStart?()
+        guard !isLocked, let win = window else {
+            onBringToFront?()
+            return
+        }
 
-        guard let win = window else { return }
-        win.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { [weak self] tracked, stop in
+        let startScreenPoint = NSEvent.mouseLocation
+        let threshold: CGFloat = 2.0
+        var didStartDrag = false
+
+        win.trackEvents(
+            matching: [.leftMouseDragged, .leftMouseUp],
+            timeout: NSEvent.foreverDuration,
+            mode: .eventTracking
+        ) { [weak self] tracked, stop in
             guard let self, let tracked else {
                 stop.pointee = true
                 return
@@ -301,20 +423,20 @@ final class StickyDragNSView: NSView {
             switch tracked.type {
             case .leftMouseDragged:
                 let current = NSEvent.mouseLocation
-                let delta = CGSize(width: current.x - start.x, height: current.y - start.y)
-                if hypot(delta.width, delta.height) > 1.0 {
-                    self.didDrag = true
-                }
-                self.onDragDelta?(delta)
-            case .leftMouseUp:
-                self.dragStartScreenPoint = nil
-                if self.showHandCursor {
-                    NSCursor.openHand.set()
+                if !didStartDrag {
+                    if hypot(current.x - startScreenPoint.x, current.y - startScreenPoint.y) >= threshold {
+                        didStartDrag = true
+                        self.onDragStart?(current)
+                    }
                 } else {
-                    NSCursor.arrow.set()
+                    self.onDragMove?(current)
                 }
-                self.onDragEnd?()
-                self.didDrag = false
+            case .leftMouseUp:
+                if didStartDrag {
+                    self.onDragEnd?(NSEvent.mouseLocation)
+                } else {
+                    self.onBringToFront?()
+                }
                 stop.pointee = true
             default:
                 break
@@ -322,101 +444,176 @@ final class StickyDragNSView: NSView {
         }
     }
 
-    override func mouseDragged(with event: NSEvent) {
-        guard !isLocked, let start = dragStartScreenPoint else { return }
-        let current = NSEvent.mouseLocation
-        let delta = CGSize(width: current.x - start.x, height: current.y - start.y)
-        if hypot(delta.width, delta.height) > 1.0 {
-            didDrag = true
-        }
-        onDragDelta?(delta)
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        guard dragStartScreenPoint != nil else { return }
-        dragStartScreenPoint = nil
-        if showHandCursor {
-            NSCursor.openHand.set()
-        } else {
-            NSCursor.arrow.set()
-        }
-        onDragEnd?()
-        didDrag = false
-    }
-
     override func rightMouseDown(with event: NSEvent) {
         onContextMenu?(event)
     }
 }
 
-// MARK: - AppKit Bottom-Right Resize Handle View
+// MARK: - AppKit Multi-Edge Resize Border Overlay View
 
-struct StickyResizeHandleView: NSViewRepresentable {
-    let onResizeStart: () -> Void
+struct StickyResizeBorderOverlayView: NSViewRepresentable {
+    let isEnabled: Bool
+    let onResizeStart: (StickyResizeEdge) -> Void
     let onResizeDelta: (CGSize) -> Void
     let onResizeEnd: () -> Void
 
-    func makeNSView(context: Context) -> StickyResizeNSView {
-        let view = StickyResizeNSView()
+    func makeNSView(context: Context) -> StickyResizeBorderNSView {
+        let view = StickyResizeBorderNSView()
+        view.isEnabled = isEnabled
         view.onResizeStart = onResizeStart
         view.onResizeDelta = onResizeDelta
         view.onResizeEnd = onResizeEnd
         return view
     }
 
-    func updateNSView(_ nsView: StickyResizeNSView, context: Context) {
+    func updateNSView(_ nsView: StickyResizeBorderNSView, context: Context) {
+        nsView.isEnabled = isEnabled
         nsView.onResizeStart = onResizeStart
         nsView.onResizeDelta = onResizeDelta
         nsView.onResizeEnd = onResizeEnd
     }
 }
 
-final class StickyResizeNSView: NSView {
-    var onResizeStart: (() -> Void)?
+final class StickyResizeBorderNSView: NSView {
+    var isEnabled = true {
+        didSet {
+            if oldValue != isEnabled {
+                window?.invalidateCursorRects(for: self)
+            }
+        }
+    }
+    var onResizeStart: ((StickyResizeEdge) -> Void)?
     var onResizeDelta: ((CGSize) -> Void)?
     var onResizeEnd: (() -> Void)?
 
-    private var startScreenPoint: NSPoint?
-    private var trackingArea: NSTrackingArea?
+    private var lastInvalidatedBounds: CGRect = .zero
+
+    private static let nwseCursor: NSCursor = makeDiagonalResizeCursor(nwse: true)
+    private static let neswCursor: NSCursor = makeDiagonalResizeCursor(nwse: false)
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
     }
 
-    override func updateTrackingAreas() {
-        super.updateTrackingAreas()
-        if let trackingArea {
-            removeTrackingArea(trackingArea)
+    override func layout() {
+        super.layout()
+        if lastInvalidatedBounds != bounds {
+            lastInvalidatedBounds = bounds
+            window?.invalidateCursorRects(for: self)
         }
-        let area = NSTrackingArea(
-            rect: bounds,
-            options: [.mouseEnteredAndExited, .cursorUpdate, .activeAlways, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        trackingArea = area
     }
 
-    override func cursorUpdate(with event: NSEvent) {
-        NSCursor.crosshair.set()
+    private func resizeRegions() -> [(edge: StickyResizeEdge, rect: CGRect)] {
+        let inset = StickyLayoutGeometry.shadowInset
+        let cardRect = bounds.insetBy(dx: inset, dy: inset)
+        guard cardRect.width > 36, cardRect.height > StickyLayoutGeometry.collapsedHeight + 16 else {
+            return []
+        }
+        let headerBottomY = cardRect.maxY - StickyLayoutGeometry.collapsedHeight
+        let sideHeight = max(0, headerBottomY - (cardRect.minY + 12))
+        let bottomWidth = max(0, cardRect.width - 24)
+        return [
+            (.bottomRight, CGRect(x: cardRect.maxX - 12, y: cardRect.minY - 6, width: 18, height: 18)),
+            (.bottomLeft, CGRect(x: cardRect.minX - 6, y: cardRect.minY - 6, width: 18, height: 18)),
+            (.bottom, CGRect(x: cardRect.minX + 12, y: cardRect.minY - 5, width: bottomWidth, height: 10)),
+            (.right, CGRect(x: cardRect.maxX - 5, y: cardRect.minY + 12, width: 10, height: sideHeight)),
+            (.left, CGRect(x: cardRect.minX - 5, y: cardRect.minY + 12, width: 10, height: sideHeight))
+        ]
     }
 
-    override func mouseEntered(with event: NSEvent) {
-        NSCursor.crosshair.set()
+    private func edge(at localPoint: NSPoint) -> StickyResizeEdge? {
+        for region in resizeRegions() where region.rect.width > 0 && region.rect.height > 0 {
+            if region.rect.contains(localPoint) {
+                return region.edge
+            }
+        }
+        return nil
     }
 
-    override func mouseExited(with event: NSEvent) {
-        NSCursor.arrow.set()
+    private func cursor(for edge: StickyResizeEdge) -> NSCursor {
+        switch edge {
+        case .left, .right:
+            return .resizeLeftRight
+        case .bottom:
+            return .resizeUpDown
+        case .bottomRight:
+            if #available(macOS 15.0, *) {
+                return .frameResize(position: .bottomRight, directions: .all)
+            }
+            return Self.nwseCursor
+        case .bottomLeft:
+            if #available(macOS 15.0, *) {
+                return .frameResize(position: .bottomLeft, directions: .all)
+            }
+            return Self.neswCursor
+        }
+    }
+
+    private static func makeDiagonalResizeCursor(nwse: Bool) -> NSCursor {
+        let size = NSSize(width: 16, height: 16)
+        let image = NSImage(size: size, flipped: false) { _ in
+            guard let cg = NSGraphicsContext.current?.cgContext else { return false }
+            cg.translateBy(x: 8, y: 8)
+            cg.rotate(by: nwse ? -CGFloat.pi / 4 : CGFloat.pi / 4)
+
+            let path = CGMutablePath()
+            // Double-headed arrow shaft + triangular heads
+            path.move(to: CGPoint(x: -6.2, y: 0))
+            path.addLine(to: CGPoint(x: -3.0, y: 3.1))
+            path.addLine(to: CGPoint(x: -3.0, y: 1.0))
+            path.addLine(to: CGPoint(x: 3.0, y: 1.0))
+            path.addLine(to: CGPoint(x: 3.0, y: 3.1))
+            path.addLine(to: CGPoint(x: 6.2, y: 0))
+            path.addLine(to: CGPoint(x: 3.0, y: -3.1))
+            path.addLine(to: CGPoint(x: 3.0, y: -1.0))
+            path.addLine(to: CGPoint(x: -3.0, y: -1.0))
+            path.addLine(to: CGPoint(x: -3.0, y: -3.1))
+            path.closeSubpath()
+
+            cg.addPath(path)
+            cg.setLineWidth(1.6)
+            cg.setLineJoin(.round)
+            cg.setStrokeColor(NSColor.white.cgColor)
+            cg.strokePath()
+
+            cg.addPath(path)
+            cg.setFillColor(NSColor.black.cgColor)
+            cg.fillPath()
+            return true
+        }
+        return NSCursor(image: image, hotSpot: NSPoint(x: 8, y: 8))
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard isEnabled, let superview else { return nil }
+        let local = convert(point, from: superview)
+        return edge(at: local) != nil ? self : nil
+    }
+
+    override func resetCursorRects() {
+        super.resetCursorRects()
+        guard isEnabled else { return }
+        for region in resizeRegions() where region.rect.width > 0 && region.rect.height > 0 {
+            addCursorRect(region.rect, cursor: cursor(for: region.edge))
+        }
     }
 
     override func mouseDown(with event: NSEvent) {
-        let start = NSEvent.mouseLocation
-        startScreenPoint = start
-        onResizeStart?()
+        guard isEnabled, let win = window else { return }
+        let local = convert(event.locationInWindow, from: nil)
+        guard let activeEdge = edge(at: local) else { return }
 
-        guard let win = window else { return }
-        win.trackEvents(matching: [.leftMouseDragged, .leftMouseUp], timeout: NSEvent.foreverDuration, mode: .eventTracking) { [weak self] tracked, stop in
+        let start = NSEvent.mouseLocation
+        cursor(for: activeEdge).push()
+        defer { NSCursor.pop() }
+
+        onResizeStart?(activeEdge)
+
+        win.trackEvents(
+            matching: [.leftMouseDragged, .leftMouseUp],
+            timeout: NSEvent.foreverDuration,
+            mode: .eventTracking
+        ) { [weak self] tracked, stop in
             guard let self, let tracked else {
                 stop.pointee = true
                 return
@@ -428,8 +625,6 @@ final class StickyResizeNSView: NSView {
                 let delta = CGSize(width: current.x - start.x, height: current.y - start.y)
                 self.onResizeDelta?(delta)
             case .leftMouseUp:
-                self.startScreenPoint = nil
-                NSCursor.arrow.set()
                 self.onResizeEnd?()
                 stop.pointee = true
             default:
@@ -437,26 +632,12 @@ final class StickyResizeNSView: NSView {
             }
         }
     }
-
-    override func mouseDragged(with event: NSEvent) {
-        guard let start = startScreenPoint else { return }
-        let current = NSEvent.mouseLocation
-        let delta = CGSize(width: current.x - start.x, height: current.y - start.y)
-        onResizeDelta?(delta)
-    }
-
-    override func mouseUp(with event: NSEvent) {
-        guard startScreenPoint != nil else { return }
-        startScreenPoint = nil
-        NSCursor.arrow.set()
-        onResizeEnd?()
-    }
 }
 
-// MARK: - Exterior Rasterized Card Shadow View
+// MARK: - Exterior 9-Slice GPU Card Shadow View
 
-/// Draws an exterior drop shadow strictly outside the sticky card rounded rectangle
-/// so `NSVisualEffectView` and `NSTextView` incur zero dynamic shadow-pass cost while dragging.
+/// Renders an exterior drop shadow into a cached 9-slice `CALayer.contents` texture
+/// so live resizing stretches smoothly on the GPU with zero per-frame CPU Gaussian blur.
 private struct StickyCardShadowView: NSViewRepresentable {
     let cornerRadius: CGFloat
     let shadowStyle: StickyShadowStyle
@@ -475,22 +656,35 @@ private struct StickyCardShadowView: NSViewRepresentable {
 }
 
 private final class StickyCardShadowNSView: NSView {
+    private struct ShadowCacheKey: Hashable {
+        let radiusHalfPt: Int
+        let style: StickyShadowStyle
+        let scaleMilli: Int
+        let exactWidthHalfPt: Int
+        let exactHeightHalfPt: Int
+    }
+
+    private static var imageCache: [ShadowCacheKey: (image: CGImage, center: CGRect, scale: CGFloat)] = [:]
+
     var cornerRadius: CGFloat = 10 {
         didSet {
-            if abs(oldValue - cornerRadius) > 0.2 { needsDisplay = true }
+            if abs(oldValue - cornerRadius) > 0.2 { updateShadowIfNeeded() }
         }
     }
     var shadowStyle: StickyShadowStyle = .soft {
         didSet {
-            if oldValue != shadowStyle { needsDisplay = true }
+            if oldValue != shadowStyle { updateShadowIfNeeded() }
         }
     }
+
+    private var appliedCacheKey: ShadowCacheKey?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
-        updateRasterizationScale()
+        layer?.shouldRasterize = false
+        layer?.contentsGravity = .resize
     }
 
     @available(*, unavailable)
@@ -500,52 +694,138 @@ private final class StickyCardShadowNSView: NSView {
 
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
+    override func layout() {
+        super.layout()
+        updateShadowIfNeeded()
+    }
+
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        updateRasterizationScale()
+        updateShadowIfNeeded()
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        updateRasterizationScale()
+        updateShadowIfNeeded()
     }
 
-    private func updateRasterizationScale() {
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        layer?.shouldRasterize = true
-        layer?.rasterizationScale = scale
-    }
+    private func updateShadowIfNeeded() {
+        guard let layer else { return }
+        guard shadowStyle != .none else {
+            if appliedCacheKey != nil || layer.contents != nil {
+                appliedCacheKey = nil
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                layer.contents = nil
+                CATransaction.commit()
+            }
+            return
+        }
+        guard bounds.width > 2, bounds.height > 2 else { return }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard shadowStyle != .none,
-              let cg = NSGraphicsContext.current?.cgContext else { return }
         let inset = StickyLayoutGeometry.shadowInset
-        let cardRect = bounds.insetBy(dx: inset, dy: inset)
-        guard cardRect.width > 2, cardRect.height > 2 else { return }
-
-        let r = min(max(cornerRadius, 0), min(cardRect.width, cardRect.height) * 0.5)
-        let cardPath = CGPath(roundedRect: cardRect, cornerWidth: r, cornerHeight: r, transform: nil)
-
-        let outsideClip = CGMutablePath()
-        outsideClip.addRect(bounds)
-        outsideClip.addPath(cardPath)
-
+        let scale = max(window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0, 1.0)
         let blur: CGFloat = (shadowStyle == .elevated) ? 14.0 : 8.0
         let yOffset: CGFloat = (shadowStyle == .elevated) ? -6.0 : -3.0
         let alpha: CGFloat = (shadowStyle == .elevated) ? 0.34 : 0.20
 
-        cg.saveGState()
-        cg.addPath(outsideClip)
-        cg.clip(using: .evenOdd)
-        cg.setShadow(
-            offset: CGSize(width: 0, height: yOffset),
-            blur: blur,
-            color: NSColor.black.withAlphaComponent(alpha).cgColor
+        let maxR = min(max(bounds.width - inset * 2, 0), max(bounds.height - inset * 2, 0)) * 0.5
+        let clampedR = min(max(cornerRadius, 0), maxR)
+        let capX = ceil(inset + clampedR + blur)
+        let capY = ceil(inset + clampedR + blur + abs(yOffset))
+        let templateW = 2 * capX + 4
+        let templateH = 2 * capY + 4
+
+        let useNineSlice = (bounds.width >= templateW && bounds.height >= templateH)
+        let drawSize = useNineSlice
+            ? CGSize(width: templateW, height: templateH)
+            : CGSize(width: ceil(bounds.width * 2) * 0.5, height: ceil(bounds.height * 2) * 0.5)
+
+        let key = ShadowCacheKey(
+            radiusHalfPt: Int((clampedR * 2).rounded()),
+            style: shadowStyle,
+            scaleMilli: Int((scale * 1000).rounded()),
+            exactWidthHalfPt: useNineSlice ? 0 : Int((drawSize.width * 2).rounded()),
+            exactHeightHalfPt: useNineSlice ? 0 : Int((drawSize.height * 2).rounded())
         )
-        cg.setFillColor(NSColor.black.cgColor)
-        cg.addPath(cardPath)
-        cg.fillPath()
-        cg.restoreGState()
+        guard appliedCacheKey != key else { return }
+        appliedCacheKey = key
+
+        let entry: (image: CGImage, center: CGRect, scale: CGFloat)
+        if let cached = Self.imageCache[key] {
+            entry = cached
+        } else {
+            let pixelW = max(1, Int((drawSize.width * scale).rounded()))
+            let pixelH = max(1, Int((drawSize.height * scale).rounded()))
+            guard let rep = NSBitmapImageRep(
+                bitmapDataPlanes: nil,
+                pixelsWide: pixelW,
+                pixelsHigh: pixelH,
+                bitsPerSample: 8,
+                samplesPerPixel: 4,
+                hasAlpha: true,
+                isPlanar: false,
+                colorSpaceName: .deviceRGB,
+                bytesPerRow: 0,
+                bitsPerPixel: 0
+            ) else { return }
+            rep.size = drawSize
+
+            guard let ctx = NSGraphicsContext(bitmapImageRep: rep) else { return }
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = ctx
+            let cg = ctx.cgContext
+            cg.clear(CGRect(origin: .zero, size: drawSize))
+
+            let cardRect = CGRect(origin: .zero, size: drawSize).insetBy(dx: inset, dy: inset)
+            if cardRect.width > 2, cardRect.height > 2 {
+                let r = min(max(clampedR, 0), min(cardRect.width, cardRect.height) * 0.5)
+                let cardPath = CGPath(roundedRect: cardRect, cornerWidth: r, cornerHeight: r, transform: nil)
+
+                let outsideClip = CGMutablePath()
+                outsideClip.addRect(CGRect(origin: .zero, size: drawSize))
+                outsideClip.addPath(cardPath)
+
+                cg.saveGState()
+                cg.addPath(outsideClip)
+                cg.clip(using: .evenOdd)
+                cg.setShadow(
+                    offset: CGSize(width: 0, height: yOffset),
+                    blur: blur,
+                    color: NSColor.black.withAlphaComponent(alpha).cgColor
+                )
+                cg.setFillColor(NSColor.black.cgColor)
+                cg.addPath(cardPath)
+                cg.fillPath()
+                cg.restoreGState()
+            }
+            NSGraphicsContext.restoreGraphicsState()
+
+            guard let cgImage = rep.cgImage else { return }
+            let center = useNineSlice
+                ? CGRect(
+                    x: capX / templateW,
+                    y: capY / templateH,
+                    width: (templateW - 2 * capX) / templateW,
+                    height: (templateH - 2 * capY) / templateH
+                )
+                : CGRect(x: 0, y: 0, width: 1, height: 1)
+
+            if Self.imageCache.count > 24 {
+                Self.imageCache.removeAll()
+            }
+            let created = (image: cgImage, center: center, scale: scale)
+            Self.imageCache[key] = created
+            entry = created
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.contents = entry.image
+        layer.contentsScale = entry.scale
+        layer.contentsGravity = .resize
+        layer.contentsCenter = entry.center
+        CATransaction.commit()
     }
 }
 
@@ -573,6 +853,12 @@ struct StickyNoteHostView: View {
                 viewModel: viewModel
             )
             .padding(StickyLayoutGeometry.shadowInset)
+            StickyResizeBorderOverlayView(
+                isEnabled: !viewModel.noteState.isCollapsed && !viewModel.noteState.isLocked,
+                onResizeStart: { viewModel.onResizeStart?($0) },
+                onResizeDelta: { viewModel.onResizeDelta?($0) },
+                onResizeEnd: { viewModel.onResizeEnd?() }
+            )
         }
     }
 }
@@ -629,8 +915,21 @@ struct StickyNoteCardView: View {
         }
     }
 
-    private var headerVisibleControls: Bool {
-        !isPreview && (isHovered || isCustomizeOpen || noteState.isLocked || noteState.isCollapsed)
+    private var showFullHeaderControls: Bool {
+        !isPreview && (isHovered || isCustomizeOpen)
+    }
+
+    private var headerFadeBaseColor: Color {
+        let showHeaderBg: Bool = switch appearance.headerStyle {
+        case .classic: true
+        case .subtle: false
+        case .hoverOnly: isHovered || isCustomizeOpen || noteState.isCollapsed
+        }
+        if showHeaderBg {
+            return StickyColor.headerColor(for: appearance.colorHex)
+                .opacity(effectiveFillOpacity * (appearance.headerStyle == .classic ? 0.96 : 0.72))
+        }
+        return BubbleColor.color(appearance.colorHex).opacity(effectiveFillOpacity)
     }
 
     private var shadowRadius: CGFloat {
@@ -661,11 +960,14 @@ struct StickyNoteCardView: View {
         let shape = RoundedRectangle(cornerRadius: appearance.cornerRadius, style: .continuous)
 
         ZStack(alignment: .bottomTrailing) {
-            ZStack {
-                if appearance.backdropBlurEnabled && !reduceTransparency {
-                    StickyVisualEffectView(isLightBackground: isLightBg)
-                }
+            if appearance.backdropBlurEnabled && !reduceTransparency {
+                StickyVisualEffectView(
+                    isLightBackground: isLightBg,
+                    cornerRadius: appearance.cornerRadius
+                )
+            }
 
+            ZStack {
                 BubbleColor.color(appearance.colorHex)
                     .opacity(effectiveFillOpacity)
 
@@ -678,9 +980,10 @@ struct StickyNoteCardView: View {
                         isLocked: viewModel.noteState.isLocked,
                         showHandCursor: false,
                         allowDoubleClick: false,
-                        onDragStart: { viewModel.onDragStart?() },
-                        onDragDelta: { viewModel.onDragDelta?($0) },
-                        onDragEnd: { viewModel.onDragEnd?() },
+                        onDragStart: { viewModel.onDragStart?($0) },
+                        onDragMove: { viewModel.onDragMove?($0) },
+                        onDragEnd: { viewModel.onDragEnd?($0) },
+                        onBringToFront: { viewModel.onBringToFront?() },
                         onDoubleClick: {},
                         onContextMenu: { viewModel.onContextMenu?($0) }
                     )
@@ -755,6 +1058,7 @@ struct StickyNoteCardView: View {
                     .frame(width: isPreview ? 6 : 7, height: isPreview ? 6 : 7)
                     .overlay(Circle().strokeBorder(.white.opacity(0.75), lineWidth: 0.6))
                     .help("High priority")
+                    .allowsHitTesting(false)
             }
 
             Text(entry.title.isEmpty ? "Untitled" : entry.title)
@@ -766,65 +1070,7 @@ struct StickyNoteCardView: View {
                 .lineLimit(1)
                 .truncationMode(.tail)
                 .frame(maxWidth: .infinity, alignment: .leading)
-
-            if headerVisibleControls {
-                HStack(spacing: 5) {
-                    if noteState.isLocked {
-                        Button {
-                            viewModel?.onUpdateState? { $0.isLocked = false }
-                        } label: {
-                            Image(systemName: "lock.fill")
-                                .font(.system(size: 10, weight: .semibold))
-                                .foregroundStyle(inkColor.opacity(0.72))
-                                .frame(width: 20, height: 20)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Unlock position & size")
-                        .accessibilityLabel("Unlock sticky note")
-                    }
-
-                    Button {
-                        isCustomizeOpen.toggle()
-                    } label: {
-                        Image(systemName: "paintpalette")
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(inkColor.opacity(0.78))
-                            .frame(width: 20, height: 20)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Customize this sticky note")
-                    .accessibilityLabel("Customize sticky note")
-                    .popover(isPresented: $isCustomizeOpen, arrowEdge: .bottom) {
-                        if let viewModel {
-                            StickyQuickCustomizeView(viewModel: viewModel)
-                        }
-                    }
-
-                    Button {
-                        viewModel?.onDoubleClickHeader?()
-                    } label: {
-                        Image(systemName: noteState.isCollapsed ? "chevron.down" : "chevron.up")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(inkColor.opacity(0.75))
-                            .frame(width: 20, height: 20)
-                    }
-                    .buttonStyle(.plain)
-                    .help(noteState.isCollapsed ? "Expand sticky note" : "Collapse sticky note")
-                    .accessibilityLabel(noteState.isCollapsed ? "Expand sticky note" : "Collapse sticky note")
-
-                    Button {
-                        viewModel?.onUnpin?()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundStyle(inkColor.opacity(0.68))
-                            .frame(width: 20, height: 20)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Unpin from desktop")
-                    .accessibilityLabel("Unpin from desktop")
-                }
-            }
+                .allowsHitTesting(false)
         }
         .padding(.horizontal, isPreview ? 9 : 11)
         .frame(height: isPreview ? 26 : StickyLayoutGeometry.collapsedHeight)
@@ -837,13 +1083,131 @@ struct StickyNoteCardView: View {
                 if !isPreview, let viewModel {
                     StickyDragInteractionView(
                         isLocked: viewModel.noteState.isLocked,
-                        onDragStart: { viewModel.onDragStart?() },
-                        onDragDelta: { viewModel.onDragDelta?($0) },
-                        onDragEnd: { viewModel.onDragEnd?() },
+                        onDragStart: { viewModel.onDragStart?($0) },
+                        onDragMove: { viewModel.onDragMove?($0) },
+                        onDragEnd: { viewModel.onDragEnd?($0) },
+                        onBringToFront: { viewModel.onBringToFront?() },
                         onDoubleClick: { viewModel.onDoubleClickHeader?() },
                         onContextMenu: { viewModel.onContextMenu?($0) }
                     )
                 }
+            }
+        }
+        .overlay(alignment: .trailing) {
+            if !isPreview {
+                ZStack(alignment: .trailing) {
+                    if !showFullHeaderControls && (noteState.isLocked || noteState.isCollapsed) {
+                        HStack(spacing: 3) {
+                            if noteState.isLocked {
+                                Button {
+                                    viewModel?.onUpdateState? { $0.isLocked = false }
+                                } label: {
+                                    Image(systemName: "lock.fill")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(inkColor.opacity(0.72))
+                                        .frame(width: 18, height: 18)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Unlock position & size")
+                                .accessibilityLabel("Unlock sticky note")
+                            }
+
+                            if noteState.isCollapsed {
+                                Button {
+                                    viewModel?.onDoubleClickHeader?()
+                                } label: {
+                                    Image(systemName: "chevron.down")
+                                        .font(.system(size: 10, weight: .semibold))
+                                        .foregroundStyle(inkColor.opacity(0.75))
+                                        .frame(width: 18, height: 18)
+                                }
+                                .buttonStyle(.plain)
+                                .help("Expand sticky note")
+                                .accessibilityLabel("Expand sticky note")
+                            }
+                        }
+                        .padding(.trailing, 8)
+                        .padding(.leading, 14)
+                        .frame(height: StickyLayoutGeometry.collapsedHeight - 2)
+                        .background(
+                            LinearGradient(
+                                colors: [headerFadeBaseColor.opacity(0), headerFadeBaseColor, headerFadeBaseColor],
+                                startPoint: .leading,
+                                endPoint: .trailing
+                            )
+                        )
+                    }
+
+                    HStack(spacing: 3) {
+                        if noteState.isLocked {
+                            Button {
+                                viewModel?.onUpdateState? { $0.isLocked = false }
+                            } label: {
+                                Image(systemName: "lock.fill")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(inkColor.opacity(0.72))
+                                    .frame(width: 18, height: 18)
+                            }
+                            .buttonStyle(.plain)
+                            .help("Unlock position & size")
+                            .accessibilityLabel("Unlock sticky note")
+                        }
+
+                        Button {
+                            isCustomizeOpen.toggle()
+                        } label: {
+                            Image(systemName: "paintpalette")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(inkColor.opacity(0.78))
+                                .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Customize this sticky note")
+                        .accessibilityLabel("Customize sticky note")
+                        .popover(isPresented: $isCustomizeOpen, arrowEdge: .bottom) {
+                            if let viewModel {
+                                StickyQuickCustomizeView(viewModel: viewModel)
+                            }
+                        }
+
+                        Button {
+                            viewModel?.onDoubleClickHeader?()
+                        } label: {
+                            Image(systemName: noteState.isCollapsed ? "chevron.down" : "chevron.up")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(inkColor.opacity(0.75))
+                                .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                        .help(noteState.isCollapsed ? "Expand sticky note" : "Collapse sticky note")
+                        .accessibilityLabel(noteState.isCollapsed ? "Expand sticky note" : "Collapse sticky note")
+
+                        Button {
+                            viewModel?.onUnpin?()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(inkColor.opacity(0.68))
+                                .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Unpin from desktop")
+                        .accessibilityLabel("Unpin from desktop")
+                    }
+                    .padding(.trailing, 8)
+                    .padding(.leading, 18)
+                    .frame(height: StickyLayoutGeometry.collapsedHeight - 2)
+                    .background(
+                        LinearGradient(
+                            colors: [headerFadeBaseColor.opacity(0), headerFadeBaseColor, headerFadeBaseColor],
+                            startPoint: .leading,
+                            endPoint: .trailing
+                        )
+                    )
+                    .opacity(showFullHeaderControls ? 1 : 0)
+                    .allowsHitTesting(showFullHeaderControls)
+                }
+                .animation(.easeOut(duration: 0.14), value: showFullHeaderControls)
             }
         }
         .overlay(alignment: .bottom) {
@@ -882,6 +1246,7 @@ struct StickyNoteCardView: View {
                             font: appearance.fontStyle.nsFont(size: appearance.fontSize),
                             textColor: inkNSColor,
                             isEditing: viewModel.isEditingNotes,
+                            isLocked: viewModel.noteState.isLocked,
                             onEditingChanged: { editing in
                                 viewModel.isEditingNotes = editing
                             },
@@ -890,6 +1255,15 @@ struct StickyNoteCardView: View {
                             },
                             onRequestKeyWindow: {
                                 viewModel.onMakePanelKey?()
+                            },
+                            onDragStart: { cursor in
+                                viewModel.onDragStart?(cursor)
+                            },
+                            onDragMove: { cursor in
+                                viewModel.onDragMove?(cursor)
+                            },
+                            onDragEnd: { cursor in
+                                viewModel.onDragEnd?(cursor)
                             },
                             registerFlushHook: { hook in
                                 viewModel.flushTextHook = hook
@@ -969,18 +1343,7 @@ struct StickyNoteCardView: View {
             }
             Spacer(minLength: 0)
         }
-        .background {
-            if !isPreview, let viewModel {
-                StickyDragInteractionView(
-                    isLocked: viewModel.noteState.isLocked,
-                    onDragStart: { viewModel.onDragStart?() },
-                    onDragDelta: { viewModel.onDragDelta?($0) },
-                    onDragEnd: { viewModel.onDragEnd?() },
-                    onDoubleClick: { viewModel.onDoubleClickHeader?() },
-                    onContextMenu: { viewModel.onContextMenu?($0) }
-                )
-            }
-        }
+        .allowsHitTesting(false)
     }
 
     // MARK: Ruled Lines & Resize Grip
@@ -1014,16 +1377,10 @@ struct StickyNoteCardView: View {
                 }
                 .allowsHitTesting(false)
             }
-            if let viewModel {
-                StickyResizeHandleView(
-                    onResizeStart: { viewModel.onResizeStart?() },
-                    onResizeDelta: { viewModel.onResizeDelta?($0) },
-                    onResizeEnd: { viewModel.onResizeEnd?() }
-                )
-            }
         }
         .frame(width: 18, height: 18)
         .padding(2)
+        .allowsHitTesting(false)
     }
 }
 
