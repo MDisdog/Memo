@@ -1647,6 +1647,197 @@ struct PlannerTests {
         check(magSnappedNear.snappedX == 360 && magSnappedNear.snappedY == 200,
               "magneticSnappedOrigin snaps to nearby stickies within neighborProximity")
 
+        // StickyLayoutGeometry: priority & deadline urgency scoring, ordering, auto-sizing, and packing.
+        let rearrangeNow = DateText.combine(
+            day: DateText.parseDay("2026-12-21")!,
+            time: DateText.parseTime("12:00")!
+        )!
+        let entryHighOverdue = Entry(id: "e1", title: "High Overdue", kind: .task, date: "2026-12-19", priority: .high, pinnedToDesktop: true)
+        let entryHighToday = Entry(id: "e2", title: "High Today", kind: .task, date: "2026-12-21", priority: .high, pinnedToDesktop: true)
+        let entryHigh2Days = Entry(id: "e3", title: "High 2d", kind: .task, date: "2026-12-23", priority: .high, pinnedToDesktop: true)
+        let entryNormalOverdue = Entry(id: "e4", title: "Normal Overdue", kind: .task, date: "2026-12-19", priority: .normal, pinnedToDesktop: true)
+        let entryHighNoDue = Entry(id: "e5", title: "High No Due", kind: .task, date: "", priority: .high, pinnedToDesktop: true)
+        let entryNormal3Days = Entry(id: "e6", title: "Normal 3d", kind: .task, date: "2026-12-24", priority: .normal, pinnedToDesktop: true)
+        let entryNormal14Days = Entry(id: "e7", title: "Normal 14d", kind: .task, date: "2027-01-04", priority: .normal, pinnedToDesktop: true)
+        let entryNormalNoDue = Entry(id: "e8", title: "Normal No Due", kind: .task, date: "", priority: .normal, pinnedToDesktop: true)
+
+        let expectedUrgencyOrder = [
+            entryHighOverdue, entryHighToday, entryHigh2Days, entryNormalOverdue,
+            entryHighNoDue, entryNormal3Days, entryNormal14Days, entryNormalNoDue
+        ]
+        let sortedUrgency = expectedUrgencyOrder.reversed().sorted {
+            StickyLayoutGeometry.rearrangeOrder($0, $1, now: rearrangeNow)
+        }
+        check(sortedUrgency.map(\.id) == expectedUrgencyOrder.map(\.id),
+              "rearrangeOrder ranks stickies strictly by priority and deadline urgency")
+
+        let urgencyScores = expectedUrgencyOrder.map { StickyLayoutGeometry.urgencyScore(for: $0, now: rearrangeNow) }
+        check(zip(urgencyScores, urgencyScores.dropFirst()).allSatisfy { $0 > $1 },
+              "urgencyScore strictly decreases across priority/deadline tiers")
+
+        let summativeNormal = Entry(
+            id: "sum1",
+            title: "Summative Essay",
+            kind: .exam,
+            date: "2026-12-25",
+            priority: .normal,
+            tags: [TaskTag.summative.rawValue],
+            pinnedToDesktop: true
+        )
+        let plainNormalSameDay = Entry(
+            id: "norm1",
+            title: "Plain Task",
+            kind: .task,
+            date: "2026-12-25",
+            priority: .normal,
+            pinnedToDesktop: true
+        )
+        check(StickyLayoutGeometry.urgencyScore(for: summativeNormal, now: rearrangeNow)
+              > StickyLayoutGeometry.urgencyScore(for: plainNormalSameDay, now: rearrangeNow),
+              "Summative tag promotes normal entry to high urgency score")
+
+        let sameDayEarly = Entry(id: "t1", title: "Morning Due", kind: .task, date: "2026-12-22", time: "09:00", priority: .normal, pinnedToDesktop: true)
+        let sameDayLate = Entry(id: "t2", title: "Evening Due", kind: .task, date: "2026-12-22", time: "18:00", priority: .normal, pinnedToDesktop: true)
+        check(StickyLayoutGeometry.urgencyScore(for: sameDayEarly, now: rearrangeNow)
+              > StickyLayoutGeometry.urgencyScore(for: sameDayLate, now: rearrangeNow),
+              "earlier time-of-day on the same due date scores higher urgency")
+
+        let defaultStickySettings = StickySettings.default
+        let urgentSize = StickyLayoutGeometry.targetSize(for: entryHighOverdue, settings: defaultStickySettings, now: rearrangeNow)
+        let lowSize = StickyLayoutGeometry.targetSize(for: entryNormalNoDue, settings: defaultStickySettings, now: rearrangeNow)
+        check(urgentSize.width > lowSize.width && urgentSize.height > lowSize.height,
+              "higher-urgency sticky gets strictly wider and taller targetSize")
+        let allSizesValid = expectedUrgencyOrder.allSatisfy { entry in
+            let sz = StickyLayoutGeometry.targetSize(for: entry, settings: defaultStickySettings, now: rearrangeNow)
+            return sz.width >= StickyLayoutGeometry.minWidth && sz.width <= StickyLayoutGeometry.maxWidth
+                && sz.height >= StickyLayoutGeometry.minHeight && sz.height <= StickyLayoutGeometry.maxHeight
+        }
+        check(allSizesValid, "targetSize stays clamped within sticky min/max width and height bounds")
+
+        // Mixed 6-entry layout: all inside bounds, zero overlaps, #1 at top-right with largest area.
+        let rearrangeBounds = CGRect(x: 0, y: 0, width: 1440, height: 850)
+        let mixedEntries = [entryNormalNoDue, entryHigh2Days, entryNormal3Days, entryHighOverdue, entryNormal14Days, entryHighToday]
+        let mixedLayout = StickyLayoutGeometry.rearrangedLayout(
+            entries: mixedEntries,
+            states: [:],
+            lockedFrames: [:],
+            settings: defaultStickySettings,
+            bounds: rearrangeBounds,
+            now: rearrangeNow
+        )
+        let mixedAllInside = mixedLayout.allSatisfy { rearrangeBounds.contains($0.frame) }
+        var mixedHasOverlap = false
+        for i in 0..<mixedLayout.count {
+            for j in (i + 1)..<mixedLayout.count {
+                if mixedLayout[i].frame.intersects(mixedLayout[j].frame) {
+                    mixedHasOverlap = true
+                }
+            }
+        }
+        let firstMixed = mixedLayout.first!
+        let firstArea = firstMixed.frame.width * firstMixed.frame.height
+        let isLargestArea = mixedLayout.allSatisfy { ($0.frame.width * $0.frame.height) <= firstArea + 0.01 }
+        check(mixedLayout.count == 6 && mixedAllInside && !mixedHasOverlap,
+              "rearrangedLayout places 6 mixed stickies inside bounds with zero overlaps")
+        check(firstMixed.id == entryHighOverdue.id
+              && abs(firstMixed.frame.maxX - (rearrangeBounds.maxX - StickyLayoutGeometry.edgeMargin)) < 0.01
+              && abs(firstMixed.frame.maxY - (rearrangeBounds.maxY - StickyLayoutGeometry.edgeMargin)) < 0.01
+              && isLargestArea,
+              "most urgent sticky lands at top-right corner with the largest area")
+
+        // Adaptive density packing with 14 entries in 1440x850.
+        let manyEntries = (0..<14).map { idx in
+            Entry(
+                id: "m\(idx)",
+                title: "Task \(idx)",
+                kind: .task,
+                date: DateText.day(Calendar.current.date(byAdding: .day, value: idx - 2, to: rearrangeNow)!),
+                priority: idx % 3 == 0 ? .high : .normal,
+                pinnedToDesktop: true
+            )
+        }
+        let denseLayout = StickyLayoutGeometry.rearrangedLayout(
+            entries: manyEntries,
+            states: [:],
+            lockedFrames: [:],
+            settings: defaultStickySettings,
+            bounds: rearrangeBounds,
+            now: rearrangeNow
+        )
+        let denseAllInside = denseLayout.count == 14 && denseLayout.allSatisfy { rearrangeBounds.contains($0.frame) }
+        var denseHasOverlap = false
+        for i in 0..<denseLayout.count {
+            for j in (i + 1)..<denseLayout.count {
+                if denseLayout[i].frame.intersects(denseLayout[j].frame) {
+                    denseHasOverlap = true
+                }
+            }
+        }
+        let denseAreas = denseLayout.map { $0.frame.width * $0.frame.height }
+        let denseMonotonicArea = zip(denseAreas, denseAreas.dropFirst()).allSatisfy { $0 + 0.01 >= $1 }
+        check(denseAllInside && !denseHasOverlap && denseMonotonicArea,
+              "adaptive density packing fits 14 stickies in bounds with zero overlaps and monotonic area")
+
+        // Locked stickies are skipped & avoided; collapsed stickies preserve collapsed height while updating expandedHeight.
+        var lockedState = StickyNoteState()
+        lockedState.isLocked = true
+        let lockedObstacle = CGRect(x: 1120, y: 600, width: 260, height: 210)
+        var collapsedState = StickyNoteState()
+        collapsedState.isCollapsed = true
+        collapsedState.height = 140
+        let specialStates: [String: StickyNoteState] = [
+            entryHighToday.id: lockedState,
+            entryNormal3Days.id: collapsedState
+        ]
+        let specialLayout = StickyLayoutGeometry.rearrangedLayout(
+            entries: [entryHighOverdue, entryHighToday, entryNormal3Days, entryNormalNoDue],
+            states: specialStates,
+            lockedFrames: [entryHighToday.id: lockedObstacle],
+            settings: defaultStickySettings,
+            bounds: rearrangeBounds,
+            now: rearrangeNow
+        )
+        let lockedOmitted = !specialLayout.contains { $0.id == entryHighToday.id }
+        let avoidsLocked = specialLayout.allSatisfy { !$0.frame.intersects(lockedObstacle) }
+        let collapsedPlacement = specialLayout.first { $0.id == entryNormal3Days.id }
+        let expectedCollapsedExpandedH = StickyLayoutGeometry.targetSize(
+            for: entryNormal3Days,
+            settings: defaultStickySettings,
+            now: rearrangeNow
+        ).height
+        check(lockedOmitted && avoidsLocked,
+              "rearrangedLayout omits locked stickies and avoids overlapping their frames")
+        check(collapsedPlacement?.frame.height == StickyLayoutGeometry.collapsedHeight
+              && collapsedPlacement?.expandedHeight == expectedCollapsedExpandedH,
+              "collapsed sticky keeps collapsedHeight while computing updated expandedHeight")
+
+        let rearrangeStateFile = FileManager.default.temporaryDirectory
+            .appendingPathComponent("StickyRearrange-\(UUID().uuidString).json")
+        let rearrangeStore = StickyStateStore(storageURL: rearrangeStateFile)
+        rearrangeStore.update(entryNormal3Days.id) {
+            $0.isCollapsed = true
+            $0.height = 140
+        }
+        rearrangeStore.applyRearrangedLayout(specialLayout)
+        let persistedCollapsed = rearrangeStore.state(for: entryNormal3Days.id)
+        check(persistedCollapsed.isCollapsed == true
+              && persistedCollapsed.height == Double(expectedCollapsedExpandedH)
+              && persistedCollapsed.originX == Double(collapsedPlacement!.frame.origin.x),
+              "applyRearrangedLayout persists frame and expandedHeight while preserving isCollapsed")
+        try? FileManager.default.removeItem(at: rearrangeStateFile)
+
+        // Idempotency.
+        let repeatLayout = StickyLayoutGeometry.rearrangedLayout(
+            entries: mixedEntries,
+            states: [:],
+            lockedFrames: [:],
+            settings: defaultStickySettings,
+            bounds: rearrangeBounds,
+            now: rearrangeNow
+        )
+        check(repeatLayout == mixedLayout,
+              "rearrangedLayout is idempotent across repeated invocations")
+
         // StickyLayoutGeometry.resolvedScreenBounds: multi-monitor center containment, largest overlap, and fallback.
         let primaryScreen = (
             frame: CGRect(x: 0, y: 0, width: 1440, height: 900),

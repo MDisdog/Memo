@@ -220,14 +220,17 @@ struct BubbleSettingsView: View {
                     Button {
                         NotificationCenter.default.post(name: BubbleAppNotification.arrangeBubbles, object: nil)
                     } label: {
-                        Label(isStarsMode ? "Re-orbit" : "Tidy", systemImage: isStarsMode ? "arrow.triangle.2.circlepath" : "sparkles.rectangle.stack")
-                            .font(.caption.weight(.medium))
+                        Label(
+                            isStarsMode ? "Re-orbit" : (isStickiesMode ? "Rearrange Stickies" : "Tidy"),
+                            systemImage: isStarsMode ? "arrow.triangle.2.circlepath" : (isStickiesMode ? "rectangle.3.group" : "sparkles.rectangle.stack")
+                        )
+                        .font(.caption.weight(.medium))
                     }
                     .controlSize(.small)
                     .help(isStarsMode
                           ? "Re-establish stable Keplerian orbits"
                           : (isStickiesMode
-                             ? "Arrange active desktop stickies in neat columns"
+                             ? "Automatically resize and arrange desktop stickies by priority and deadline"
                              : "Arrange active desktop bubbles neatly in the top-right corner"))
                 }
             }
@@ -824,6 +827,23 @@ struct BubbleSettingsView: View {
                     detail: "Gently aligns sticky notes to screen margins and nearby notes on release (hold Option to bypass).",
                     keyPath: \.sticky.snapToEdgesEnabled
                 )
+
+                if settings.bubblesEnabled && !store.pinnedEntries.isEmpty {
+                    Divider()
+                    HStack {
+                        Text("Automatically resize and position unlocked desktop stickies by priority and deadline.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                        Button {
+                            NotificationCenter.default.post(name: BubbleAppNotification.arrangeBubbles, object: nil)
+                        } label: {
+                            Label("Rearrange Stickies", systemImage: "rectangle.3.group")
+                                .font(.caption.weight(.medium))
+                        }
+                        .controlSize(.small)
+                    }
+                }
             }
         }
         .disabled(!settings.bubblesEnabled)

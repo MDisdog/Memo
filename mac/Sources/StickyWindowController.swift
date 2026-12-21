@@ -33,6 +33,7 @@ final class StickyDesktopController: NSObject, ObservableObject {
     private var dragStartMouseLocation: CGPoint = .zero
     private var lastAppliedDragCursor: CGPoint?
     private var settlingIDs: Set<String> = []
+    private var arrangeAnimationGeneration: Int = 0
 
     private var activeResizeID: String?
     private var activeResizeEdge: StickyResizeEdge = .bottomRight
@@ -753,40 +754,123 @@ final class StickyDesktopController: NSObject, ObservableObject {
 
     func arrangeStickiesNeatly() {
         let settings = settingsStore.settings
-        guard settings.bubblesEnabled, settings.displayMode == .stickies else { return }
-        let bounds = desktopBounds
-        var placed: [CGRect] = []
+        guard settings.bubblesEnabled,
+              settings.displayMode == .stickies,
+              activeDragID == nil,
+              activeResizeID == nil else { return }
 
-        for (index, entry) in store.pinnedEntries.enumerated() {
+        flushPendingEdits()
+
+        let bounds = desktopBounds
+        let pinned = store.pinnedEntries
+        guard !pinned.isEmpty else { return }
+
+        var statesByID: [String: StickyNoteState] = [:]
+        var lockedFrames: [String: CGRect] = [:]
+        var placedFallback: [CGRect] = Array(cardFrames.values)
+
+        for (index, entry) in pinned.enumerated() {
             let state = stickyStateStore.state(for: entry.id)
-            let w = state.width.map { CGFloat($0) } ?? CGFloat(settings.sticky.defaultWidth)
-            let expandedH = state.height.map { CGFloat($0) } ?? CGFloat(settings.sticky.defaultHeight)
-            let cascaded = StickyLayoutGeometry.defaultCascadeFrame(
-                index: index,
-                size: CGSize(width: w, height: expandedH),
-                bounds: bounds,
-                existingFrames: placed
-            )
-            let finalFrame: CGRect
-            if state.isCollapsed {
-                finalFrame = StickyLayoutGeometry.clampedFrame(
-                    CGRect(
-                        x: cascaded.origin.x,
-                        y: cascaded.maxY - StickyLayoutGeometry.collapsedHeight,
-                        width: cascaded.width,
-                        height: StickyLayoutGeometry.collapsedHeight
-                    ),
-                    in: bounds,
-                    isCollapsed: true
-                )
-            } else {
-                finalFrame = cascaded
+            statesByID[entry.id] = state
+            if state.isLocked {
+                if let existing = cardFrames[entry.id] {
+                    lockedFrames[entry.id] = existing
+                } else {
+                    let fallback = resolvedCardFrame(
+                        for: entry.id,
+                        index: index,
+                        noteState: state,
+                        settings: settings,
+                        bounds: bounds,
+                        existingFrames: placedFallback
+                    )
+                    lockedFrames[entry.id] = fallback
+                    placedFallback.append(fallback)
+                }
             }
-            placed.append(finalFrame)
-            cardFrames[entry.id] = finalFrame
-            stickyStateStore.setFrame(finalFrame, for: entry.id)
-            panels[entry.id]?.setFrame(panelFrame(forCardFrame: finalFrame), display: true)
         }
+
+        let placements = StickyLayoutGeometry.rearrangedLayout(
+            entries: pinned,
+            states: statesByID,
+            lockedFrames: lockedFrames,
+            settings: settings.sticky,
+            bounds: bounds
+        )
+        guard !placements.isEmpty else { return }
+
+        let inset = StickyLayoutGeometry.shadowInset
+        var alignedPlacements: [StickyRearrangedPlacement] = []
+        alignedPlacements.reserveCapacity(placements.count)
+        var targetPanelFrames: [(panel: StickyNotePanel, frame: NSRect)] = []
+        targetPanelFrames.reserveCapacity(placements.count)
+
+        for placement in placements {
+            let isCollapsed = statesByID[placement.id]?.isCollapsed ?? false
+            let scale = max(panels[placement.id]?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 1.0, 1.0)
+            let alignedW = round(placement.frame.width * scale) / scale
+            let alignedH = isCollapsed
+                ? StickyLayoutGeometry.collapsedHeight
+                : round(placement.frame.height * scale) / scale
+            let alignedX = round(placement.frame.origin.x * scale) / scale
+            let alignedY = round(placement.frame.origin.y * scale) / scale
+            let clampedCard = StickyLayoutGeometry.clampedFrame(
+                CGRect(x: alignedX, y: alignedY, width: alignedW, height: alignedH),
+                in: bounds,
+                isCollapsed: isCollapsed
+            )
+            let alignedExpandedH = min(
+                max(round(placement.expandedHeight * scale) / scale, StickyLayoutGeometry.minHeight),
+                StickyLayoutGeometry.maxHeight
+            )
+            let finalPlacement = StickyRearrangedPlacement(
+                id: placement.id,
+                frame: clampedCard,
+                expandedHeight: alignedExpandedH,
+                urgencyScore: placement.urgencyScore
+            )
+            alignedPlacements.append(finalPlacement)
+            cardFrames[placement.id] = clampedCard
+
+            if let panel = panels[placement.id] {
+                let targetPanelOrigin = CGPoint(
+                    x: round((clampedCard.origin.x - inset) * scale) / scale,
+                    y: round((clampedCard.origin.y - inset) * scale) / scale
+                )
+                let targetPanelSize = CGSize(
+                    width: round((clampedCard.width + inset * 2) * scale) / scale,
+                    height: round((clampedCard.height + inset * 2) * scale) / scale
+                )
+                targetPanelFrames.append((panel, NSRect(origin: targetPanelOrigin, size: targetPanelSize)))
+            }
+        }
+
+        arrangeAnimationGeneration += 1
+        let generation = arrangeAnimationGeneration
+        let movedIDs = Set(alignedPlacements.map(\.id))
+        settlingIDs.formUnion(movedIDs)
+
+        stickyStateStore.applyRearrangedLayout(alignedPlacements)
+
+        for placement in alignedPlacements.reversed() {
+            panels[placement.id]?.orderFront(nil)
+        }
+
+        let duration: TimeInterval = NSWorkspace.shared.accessibilityDisplayShouldReduceMotion ? 0 : 0.26
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = duration
+            context.timingFunction = CAMediaTimingFunction(controlPoints: 0.22, 1.0, 0.36, 1.0)
+            for (panel, targetFrame) in targetPanelFrames {
+                panel.animator().setFrame(targetFrame, display: true)
+            }
+        }, completionHandler: { [weak self] in
+            Task { @MainActor in
+                guard let self, self.arrangeAnimationGeneration == generation else { return }
+                self.settlingIDs.subtract(movedIDs)
+            }
+        })
+
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
 
     // MARK: Inline Editing Flush
@@ -1002,11 +1086,12 @@ final class StickyDesktopController: NSObject, ObservableObject {
         menu.addItem(.separator())
 
         let tidyItem = NSMenuItem(
-            title: "Tidy Desktop Stickies",
+            title: "Rearrange Stickies",
             action: #selector(menuArrangeStickies(_:)),
             keyEquivalent: ""
         )
         tidyItem.target = self
+        tidyItem.image = NSImage(systemSymbolName: "rectangle.3.group", accessibilityDescription: nil)
         menu.addItem(tidyItem)
 
         let switchItem = NSMenuItem(

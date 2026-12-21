@@ -223,6 +223,21 @@ struct PlannerView: View {
                     }
                     .help("New entry (⌘N)")
                 }
+                if bubbleSettings.settings.displayMode == .stickies && bubbleSettings.settings.bubblesEnabled {
+                    ToolbarItem(placement: .automatic) {
+                        Button {
+                            NotificationCenter.default.post(name: BubbleAppNotification.arrangeBubbles, object: nil)
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: "rectangle.3.group")
+                                Text("Rearrange Stickies")
+                            }
+                        }
+                        .disabled(store.pinnedEntries.isEmpty)
+                        .help("Rearrange desktop stickies by priority and deadline (⌥⌘B)")
+                        .accessibilityLabel("Rearrange Stickies")
+                    }
+                }
                 ToolbarItem(placement: .automatic) {
                     let mode = bubbleSettings.settings.displayMode
                     let hasPinned = !store.pinnedEntries.isEmpty

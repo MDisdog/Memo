@@ -260,7 +260,7 @@ struct MemoApp: App {
     private var tidyMenuTitle: String {
         switch bubbleSettings.settings.displayMode {
         case .bubbles: "Tidy Desktop Bubbles"
-        case .stickies: "Tidy Desktop Stickies"
+        case .stickies: "Rearrange Stickies"
         case .stars: "Re-establish Star Orbits"
         }
     }

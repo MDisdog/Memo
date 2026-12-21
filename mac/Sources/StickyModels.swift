@@ -713,6 +713,27 @@ final class StickyStateStore: ObservableObject {
         }
     }
 
+    func applyRearrangedLayout(_ placements: [StickyRearrangedPlacement]) {
+        guard !placements.isEmpty else { return }
+        var updated = states
+        var changed = false
+        for placement in placements {
+            var draft = updated[placement.id] ?? StickyNoteState()
+            draft.originX = Double(placement.frame.origin.x)
+            draft.originY = Double(placement.frame.origin.y)
+            draft.width = Double(placement.frame.size.width)
+            draft.height = Double(placement.expandedHeight)
+            let sanitized = draft.clamped
+            if sanitized != (updated[placement.id] ?? StickyNoteState()) {
+                updated[placement.id] = sanitized
+                changed = true
+            }
+        }
+        guard changed else { return }
+        states = updated
+        persist()
+    }
+
     func resetVisualOverrides(for id: String) {
         guard states[id] != nil else { return }
         update(id) { $0.resetVisualOverrides() }
@@ -762,6 +783,13 @@ enum StickyResizeEdge: Equatable {
     case bottom
     case bottomLeft
     case bottomRight
+}
+
+struct StickyRearrangedPlacement: Equatable {
+    let id: String
+    let frame: CGRect
+    let expandedHeight: CGFloat
+    let urgencyScore: Double
 }
 
 // MARK: - Sticky Layout & Snapping Geometry
@@ -1153,5 +1181,230 @@ enum StickyLayoutGeometry {
             }
         }
         return candidateFrame(slot: index)
+    }
+
+    // MARK: Priority & Deadline Rearrange Engine
+
+    static func urgencyScore(for entry: Entry, now: Date = .now) -> Double {
+        let priorityWeight: Double = entry.effectivePriority == .high ? 0.42 : 0.0
+        let deadlineWeight: Double
+        if let days = BubbleSizing.daysRemaining(for: entry, now: now) {
+            if days < 0 {
+                deadlineWeight = 0.53 + min(-days, 7.0) / 7.0 * 0.05
+            } else if days == 0 {
+                deadlineWeight = 0.53
+            } else if days <= 1 {
+                deadlineWeight = 0.53 - days * 0.08
+            } else if days <= 3 {
+                deadlineWeight = 0.45 - ((days - 1.0) / 2.0) * 0.11
+            } else if days <= 7 {
+                deadlineWeight = 0.34 - ((days - 3.0) / 4.0) * 0.14
+            } else if days <= 14 {
+                deadlineWeight = 0.20 - ((days - 7.0) / 7.0) * 0.09
+            } else if days <= 30 {
+                deadlineWeight = 0.11 - ((days - 14.0) / 16.0) * 0.06
+            } else {
+                deadlineWeight = max(0.02, 0.05 - ((days - 30.0) / 60.0) * 0.03)
+            }
+        } else {
+            deadlineWeight = 0.0
+        }
+        return min(max(priorityWeight + deadlineWeight, 0.0), 1.0)
+    }
+
+    static func rearrangeOrder(_ a: Entry, _ b: Entry, now: Date = .now) -> Bool {
+        let scoreA = urgencyScore(for: a, now: now)
+        let scoreB = urgencyScore(for: b, now: now)
+        if abs(scoreA - scoreB) > 1e-6 {
+            return scoreA > scoreB
+        }
+        if a.effectivePriority != b.effectivePriority {
+            return a.effectivePriority == .high
+        }
+        let daysA = BubbleSizing.daysRemaining(for: a, now: now)
+        let daysB = BubbleSizing.daysRemaining(for: b, now: now)
+        switch (daysA, daysB) {
+        case (.some, .none):
+            return true
+        case (.none, .some):
+            return false
+        case let (.some(dA), .some(dB)) where abs(dA - dB) > 1e-6:
+            return dA < dB
+        default:
+            break
+        }
+        if a.time.isEmpty != b.time.isEmpty {
+            return !a.time.isEmpty
+        }
+        if a.time != b.time {
+            return a.time < b.time
+        }
+        let titleCompare = a.title.localizedStandardCompare(b.title)
+        if titleCompare != .orderedSame {
+            return titleCompare == .orderedAscending
+        }
+        return a.id < b.id
+    }
+
+    static func targetSize(
+        for entry: Entry,
+        settings: StickySettings,
+        densityScale: CGFloat = 1.0,
+        now: Date = .now
+    ) -> CGSize {
+        let s = settings.clamped
+        let score = CGFloat(urgencyScore(for: entry, now: now))
+        let widthScale: CGFloat = 0.82 + 0.46 * score
+        let heightScale: CGFloat = 0.78 + 0.54 * score
+        let rawW = CGFloat(s.defaultWidth) * widthScale * densityScale
+        let rawH = CGFloat(s.defaultHeight) * heightScale * densityScale
+        let clampedW = min(max(rawW, minWidth), maxWidth).rounded()
+        let clampedH = min(max(rawH, minHeight), maxHeight).rounded()
+        return CGSize(width: clampedW, height: clampedH)
+    }
+
+    static func rearrangedLayout(
+        entries: [Entry],
+        states: [String: StickyNoteState],
+        lockedFrames: [String: CGRect],
+        settings: StickySettings,
+        bounds: CGRect,
+        now: Date = .now
+    ) -> [StickyRearrangedPlacement] {
+        let unlocked = entries
+            .filter { states[$0.id]?.isLocked != true }
+            .sorted { rearrangeOrder($0, $1, now: now) }
+        guard !unlocked.isEmpty else { return [] }
+
+        let obstacles: [CGRect] = lockedFrames.compactMap { id, frame in
+            states[id]?.isLocked == true ? frame : nil
+        }
+
+        let gap: CGFloat = 14.0
+        let margin = edgeMargin
+        let usableMaxW = max(minWidth, bounds.width - margin * 2)
+        let usableMaxH = max(minHeight, bounds.height - margin * 2)
+
+        func firstBlockingObstacle(for rect: CGRect) -> CGRect? {
+            let expanded = rect.insetBy(dx: -gap * 0.5, dy: -gap * 0.5)
+            return obstacles.first { $0.intersects(expanded) }
+        }
+
+        func packColumns(densityScale: CGFloat) -> (placements: [StickyRearrangedPlacement], didOverflow: Bool) {
+            var placements: [StickyRearrangedPlacement] = []
+            placements.reserveCapacity(unlocked.count)
+
+            var colRightX = bounds.maxX - margin
+            var cursorY = bounds.maxY - margin
+            var colMaxWidth: CGFloat = 0
+            var columnHasItems = false
+            var overflowCycle = 0
+            var didOverflow = false
+
+            func advanceColumn(for itemWidth: CGFloat) {
+                let stepWidth = colMaxWidth > 0 ? colMaxWidth : itemWidth
+                colRightX -= (stepWidth + gap)
+                cursorY = bounds.maxY - margin
+                colMaxWidth = 0
+                columnHasItems = false
+                if colRightX - itemWidth < bounds.minX + margin {
+                    didOverflow = true
+                    overflowCycle += 1
+                    let offset = CGFloat(overflowCycle) * 18.0
+                    colRightX = bounds.maxX - margin - offset
+                    cursorY = bounds.maxY - margin - offset
+                }
+            }
+
+            for entry in unlocked {
+                let score = urgencyScore(for: entry, now: now)
+                let rawSize = targetSize(for: entry, settings: settings, densityScale: densityScale, now: now)
+                let size = CGSize(
+                    width: min(rawSize.width, usableMaxW),
+                    height: min(rawSize.height, usableMaxH)
+                )
+                let isCollapsed = states[entry.id]?.isCollapsed ?? false
+                let displayH = isCollapsed ? collapsedHeight : size.height
+
+                var candidate = CGRect(
+                    x: colRightX - size.width,
+                    y: cursorY - displayH,
+                    width: size.width,
+                    height: displayH
+                )
+
+                var shiftedPastObstacle = false
+                var guardCount = 0
+                let maxIterations = max(24, (obstacles.count + 2) * 8)
+
+                while guardCount < maxIterations {
+                    guardCount += 1
+                    if let blocker = firstBlockingObstacle(for: candidate) {
+                        let nextCursorY = min(cursorY, blocker.minY - gap)
+                        if nextCursorY - displayH < bounds.minY + margin {
+                            if didOverflow && overflowCycle > 2 {
+                                break
+                            }
+                            advanceColumn(for: size.width)
+                            shiftedPastObstacle = false
+                            candidate = CGRect(
+                                x: colRightX - size.width,
+                                y: cursorY - displayH,
+                                width: size.width,
+                                height: displayH
+                            )
+                            continue
+                        }
+                        cursorY = nextCursorY
+                        shiftedPastObstacle = true
+                        candidate.origin.y = cursorY - displayH
+                        continue
+                    }
+
+                    if candidate.minY < bounds.minY + margin && (columnHasItems || shiftedPastObstacle) {
+                        advanceColumn(for: size.width)
+                        shiftedPastObstacle = false
+                        candidate = CGRect(
+                            x: colRightX - size.width,
+                            y: cursorY - displayH,
+                            width: size.width,
+                            height: displayH
+                        )
+                        continue
+                    }
+
+                    break
+                }
+
+                let finalRect = clampedFrame(candidate, in: bounds, isCollapsed: isCollapsed)
+                placements.append(
+                    StickyRearrangedPlacement(
+                        id: entry.id,
+                        frame: finalRect,
+                        expandedHeight: size.height,
+                        urgencyScore: score
+                    )
+                )
+                colMaxWidth = max(colMaxWidth, finalRect.width)
+                cursorY = finalRect.minY - gap
+                columnHasItems = true
+            }
+
+            return (placements, didOverflow)
+        }
+
+        let scales: [CGFloat] = [1.0, 0.92, 0.84, 0.76, 0.70]
+        var lastResult = packColumns(densityScale: scales[0])
+        if !lastResult.didOverflow {
+            return lastResult.placements
+        }
+        for scale in scales.dropFirst() {
+            let result = packColumns(densityScale: scale)
+            lastResult = result
+            if !result.didOverflow {
+                return result.placements
+            }
+        }
+        return lastResult.placements
     }
 }
