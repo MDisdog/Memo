@@ -2,20 +2,9 @@ import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
 
-struct NewEntryAction {
-    let run: () -> Void
-    func callAsFunction() { run() }
-}
-
-struct NewEntryKey: FocusedValueKey {
-    typealias Value = NewEntryAction
-}
-
-extension FocusedValues {
-    var newMemoEntry: NewEntryAction? {
-        get { self[NewEntryKey.self] }
-        set { self[NewEntryKey.self] = newValue }
-    }
+enum MemoAppNotification {
+    static let newEntry = Notification.Name("MemoAppNotification.newEntry")
+    static let selectSection = Notification.Name("MemoAppNotification.selectSection")
 }
 
 // MARK: - App Delegate (Keeps Desktop Bubbles Alive After Main Window Closes)
@@ -25,9 +14,12 @@ final class MemoAppDelegate: NSObject, NSApplicationDelegate {
     @MainActor static var onReopen: (() -> Void)?
     @MainActor static var onWillTerminate: (() -> Void)?
 
+    private let mainMenuStabilizer = MainMenuStabilizer()
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         MainActor.assumeIsolated {
             Self.onDidFinishLaunching?()
+            self.mainMenuStabilizer.install()
         }
     }
 
@@ -116,11 +108,18 @@ final class BubbleAppCoordinator: ObservableObject {
         starController.stop()
     }
 
+    var pendingNewEntry: Bool = false
+    var pendingSection: PlannerSection?
+
+    private var mainWindow: NSWindow? {
+        NSApp.windows.first(where: {
+            !($0 is BubbleStagePanel) && !($0 is BubbleDetailCardPanel) && !($0 is StickyNotePanel) && !($0 is StarStagePanel) && $0.canBecomeMain
+        })
+    }
+
     func openMainWindow() {
         NSApp.activate(ignoringOtherApps: true)
-        if let existing = NSApp.windows.first(where: {
-            !($0 is BubbleStagePanel) && !($0 is BubbleDetailCardPanel) && !($0 is StickyNotePanel) && !($0 is StarStagePanel) && $0.canBecomeMain
-        }) {
+        if let existing = mainWindow {
             if existing.isMiniaturized {
                 existing.deminiaturize(nil)
             }
@@ -128,6 +127,42 @@ final class BubbleAppCoordinator: ObservableObject {
             return
         }
         openMemoWindowAction?()
+    }
+
+    func triggerNewEntry() {
+        if mainWindow != nil {
+            openMainWindow()
+            NotificationCenter.default.post(name: MemoAppNotification.newEntry, object: nil)
+        } else {
+            pendingNewEntry = true
+            openMainWindow()
+        }
+    }
+
+    func triggerSelectSection(_ section: PlannerSection) {
+        if mainWindow != nil {
+            openMainWindow()
+            NotificationCenter.default.post(
+                name: MemoAppNotification.selectSection,
+                object: nil,
+                userInfo: ["section": section.rawValue]
+            )
+        } else {
+            pendingSection = section
+            openMainWindow()
+        }
+    }
+
+    func consumePendingNewEntry() -> Bool {
+        let pending = pendingNewEntry
+        pendingNewEntry = false
+        return pending
+    }
+
+    func consumePendingSection() -> PlannerSection? {
+        let pending = pendingSection
+        pendingSection = nil
+        return pending
     }
 
     func consumePendingFocusEntryID() -> String? {
@@ -152,12 +187,11 @@ final class BubbleAppCoordinator: ObservableObject {
 @main
 struct MemoApp: App {
     @NSApplicationDelegateAdaptor(MemoAppDelegate.self) private var appDelegate
-    @StateObject private var store: PlannerStore
-    @StateObject private var bubbleSettings: BubbleSettingsStore
-    @StateObject private var bubbleCoordinator: BubbleAppCoordinator
-    @StateObject private var updater: AppUpdater
+    private let store: PlannerStore
+    private let bubbleSettings: BubbleSettingsStore
+    private let bubbleCoordinator: BubbleAppCoordinator
+    private let updater: AppUpdater
     private let notifications: PlannerNotifications
-    @FocusedValue(\.newMemoEntry) private var newEntry
 
     init() {
         let notifications = PlannerNotifications()
@@ -176,10 +210,10 @@ struct MemoApp: App {
         )
         let appUpdater = AppUpdater()
 
-        _store = StateObject(wrappedValue: plannerStore)
-        _bubbleSettings = StateObject(wrappedValue: settingsStore)
-        _bubbleCoordinator = StateObject(wrappedValue: coordinator)
-        _updater = StateObject(wrappedValue: appUpdater)
+        self.store = plannerStore
+        self.bubbleSettings = settingsStore
+        self.bubbleCoordinator = coordinator
+        self.updater = appUpdater
 
         MemoAppDelegate.onDidFinishLaunching = { [weak coordinator, weak appUpdater] in
             coordinator?.startIfNeeded()
@@ -209,80 +243,23 @@ struct MemoApp: App {
         .defaultSize(width: 920, height: 640)
         .windowResizability(.contentMinSize)
         .commands {
-            CommandGroup(replacing: .undoRedo) {
-                Button(undoMenuTitle) { performUndo() }
-                    .keyboardShortcut("z", modifiers: .command)
-                    .disabled(!store.canUndo)
+            SidebarCommands()
+            MemoViewMenuCommands { section in
+                bubbleCoordinator.triggerSelectSection(section)
             }
-            CommandGroup(replacing: .newItem) {
-                Button("New Entry") { newEntry?() }
-                    .keyboardShortcut("n")
-                    .disabled(newEntry == nil)
-                Divider()
-                Button("Import Entries…", action: importEntries)
-                Button("Export Entries…", action: exportEntries)
-                    .disabled(store.entries.isEmpty)
-                Divider()
-                Button("Restore Version…") { store.presentVersions() }
-            }
-            CommandGroup(after: .appInfo) {
-                Button(updateMenuTitle) { updater.checkForUpdates(userInitiated: true) }
-                Divider()
-                Button("Notification Settings…") { notifications.openSystemSettings() }
-                Divider()
-                Button("Desktop Bubbles, Stickies & Stars…") {
-                    bubbleCoordinator.controller.openBubbleSettings()
-                }
-                .keyboardShortcut("b", modifiers: [.command, .shift])
-                Menu("Desktop Mode") {
-                    ForEach(DesktopDisplayMode.allCases) { mode in
-                        Button {
-                            bubbleSettings.update { $0.displayMode = mode }
-                        } label: {
-                            HStack {
-                                Label(mode.title, systemImage: mode.symbol)
-                                if bubbleSettings.settings.displayMode == mode {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                }
-                Button(tidyMenuTitle) {
-                    NotificationCenter.default.post(name: BubbleAppNotification.arrangeBubbles, object: nil)
-                }
-                .keyboardShortcut("b", modifiers: [.command, .option])
-                .disabled(store.pinnedEntries.isEmpty || !bubbleSettings.settings.bubblesEnabled)
-            }
-        }
-    }
-
-    private var tidyMenuTitle: String {
-        switch bubbleSettings.settings.displayMode {
-        case .bubbles: "Tidy Desktop Bubbles"
-        case .stickies: "Rearrange Stickies"
-        case .stars: "Re-establish Star Orbits"
-        }
-    }
-
-    private var updateMenuTitle: String {
-        if let update = updater.availableUpdate {
-            return "Install Update (\(update.version.displayString))…"
-        }
-        return "Check for Updates…"
-    }
-
-    private var undoMenuTitle: String {
-        if let label = store.undoLabel { return "Undo \(label)" }
-        return "Undo"
-    }
-
-    /// Let a focused text field handle ⌘Z itself; otherwise undo the planner change.
-    private func performUndo() {
-        if let textView = NSApp.keyWindow?.firstResponder as? NSTextView {
-            textView.undoManager?.undo()
-        } else {
-            store.undo()
+            MemoFileMenuCommands(
+                store: store,
+                onNewEntry: { bubbleCoordinator.triggerNewEntry() },
+                onImport: importEntries,
+                onExport: exportEntries
+            )
+            MemoAppMenuCommands(
+                store: store,
+                bubbleSettings: bubbleSettings,
+                updater: updater,
+                notifications: notifications,
+                coordinator: bubbleCoordinator
+            )
         }
     }
 
@@ -301,6 +278,120 @@ struct MemoApp: App {
         panel.nameFieldStringValue = "Memo-\(DateText.day(.now)).json"
         panel.allowedContentTypes = [.json]
         if panel.runModal() == .OK, let url = panel.url { store.export(to: url) }
+    }
+}
+
+// MARK: - Isolated Command Groups
+
+private struct MemoViewMenuCommands: Commands {
+    let onSelectSection: (PlannerSection) -> Void
+
+    private static let sections: [(PlannerSection, String, Character)] = [
+        (.today, "Today", "1"),
+        (.week, "This Week", "2"),
+        (.projects, "Projects", "3"),
+        (.all, "All Entries", "4"),
+        (.tasks, "Tasks", "5"),
+        (.exams, "Exams", "6"),
+        (.study, "Study", "7"),
+        (.calendar, "Calendar", "8"),
+        (.completed, "Completed", "9")
+    ]
+
+    var body: some Commands {
+        CommandGroup(after: .sidebar) {
+            Button("Toggle Toolbar") {
+                NSApp.sendAction(#selector(NSWindow.toggleToolbarShown(_:)), to: nil, from: nil)
+            }
+            .keyboardShortcut("t", modifiers: [.command, .option])
+            Divider()
+            ForEach(Self.sections, id: \.0) { section, title, key in
+                Button(title) {
+                    onSelectSection(section)
+                }
+                .keyboardShortcut(KeyEquivalent(key), modifiers: .command)
+            }
+            Divider()
+            Button("Enter Full Screen") {
+                NSApp.sendAction(#selector(NSWindow.toggleFullScreen(_:)), to: nil, from: nil)
+            }
+            .keyboardShortcut("f", modifiers: [.command, .control])
+        }
+    }
+}
+
+private struct MemoFileMenuCommands: Commands {
+    @ObservedObject var store: PlannerStore
+    let onNewEntry: () -> Void
+    let onImport: () -> Void
+    let onExport: () -> Void
+
+    var body: some Commands {
+        CommandGroup(replacing: .newItem) {
+            Button("New Entry", action: onNewEntry)
+                .keyboardShortcut("n")
+            Divider()
+            Button("Import Entries…", action: onImport)
+            Button("Export Entries…", action: onExport)
+                .disabled(store.entries.isEmpty)
+            Divider()
+            Button("Restore Version…") { store.presentVersions() }
+        }
+    }
+}
+
+private struct MemoAppMenuCommands: Commands {
+    @ObservedObject var store: PlannerStore
+    @ObservedObject var bubbleSettings: BubbleSettingsStore
+    @ObservedObject var updater: AppUpdater
+    let notifications: PlannerNotifications
+    let coordinator: BubbleAppCoordinator
+
+    var body: some Commands {
+        CommandGroup(after: .appInfo) {
+            Button(updateMenuTitle) { updater.checkForUpdates(userInitiated: true) }
+            Divider()
+            Button("Notification Settings…") { notifications.openSystemSettings() }
+            Divider()
+            Button("Desktop Bubbles, Stickies & Stars…") {
+                coordinator.controller.openBubbleSettings()
+            }
+            .keyboardShortcut("b", modifiers: [.command, .shift])
+            Menu("Desktop Mode") {
+                ForEach(DesktopDisplayMode.allCases) { mode in
+                    Button {
+                        bubbleSettings.update { $0.displayMode = mode }
+                    } label: {
+                        HStack {
+                            Label(mode.title, systemImage: mode.symbol)
+                            if bubbleSettings.settings.displayMode == mode {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            }
+            Button(tidyMenuTitle) {
+                NotificationCenter.default.post(name: BubbleAppNotification.arrangeBubbles, object: nil)
+            }
+            .keyboardShortcut("b", modifiers: [.command, .option])
+            .disabled(store.pinnedEntries.isEmpty || !bubbleSettings.settings.bubblesEnabled)
+        }
+    }
+
+    private var tidyMenuTitle: String {
+        switch bubbleSettings.settings.displayMode {
+        case .bubbles: "Tidy Desktop Bubbles"
+        case .stickies: "Rearrange Stickies"
+        case .stars: "Re-establish Star Orbits"
+        }
+    }
+
+    private var updateMenuTitle: String {
+        if let update = updater.availableUpdate {
+            return "Install Update (\(update.version.displayString))…"
+        }
+        return "Check for Updates…"
     }
 }
 

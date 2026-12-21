@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 @main
@@ -3428,7 +3429,119 @@ struct PlannerTests {
               && capWorld.shockwaves.isEmpty,
               "transient explosion particles (\(transientCount)/\(StarPhysicsTuning.maxTransientSparks)) respect cap and emit zero shockwaves")
 
+        // MARK: PlannerStore + native UndoManager integration & MainMenuStabilizer
+
+        let umStore = temporaryStore()
+        let um = UndoManager()
+        um.groupsByEvent = false
+        umStore.attachUndoManager(um)
+
+        let umEntry = Entry(title: "Menu test task", kind: .task, subject: "History")
+        um.beginUndoGrouping()
+        check(umStore.save(umEntry, replacing: nil), "saving entry with attached UndoManager succeeds")
+        um.endUndoGrouping()
+        check(um.canUndo && um.undoActionName == "New “Menu test task”",
+              "UndoManager tracks planner save with matching action name")
+
+        um.beginUndoGrouping()
+        umStore.togglePin(umEntry.id)
+        um.endUndoGrouping()
+        check(um.undoActionName == "Pin “Menu test task”" && umStore.pinnedEntries.count == 1,
+              "UndoManager tracks pin action name")
+
+        um.beginUndoGrouping()
+        check(umStore.delete(umEntry.id), "deleting entry with attached UndoManager succeeds")
+        um.endUndoGrouping()
+        check(umStore.pendingUndo?.title == umEntry.title && um.undoActionName == "Delete “Menu test task”",
+              "UndoManager tracks delete action name and shows undo banner")
+
+        um.undo()
+        check(umStore.entries.count == 1
+              && umStore.pendingUndo == nil
+              && um.canRedo
+              && umStore.canRedo
+              && umStore.redoLabel == "Delete “Menu test task”",
+              "UndoManager.undo() restores deleted entry, clears banner, and enables redo")
+
+        um.redo()
+        check(umStore.entries.isEmpty && um.canUndo && umStore.canUndo && !umStore.canRedo,
+              "UndoManager.redo() reapplies deletion and re-enables undo")
+
+        // Direct store.undo() stays synchronized with an attached UndoManager
+        umStore.undo()
+        check(umStore.entries.count == 1 && umStore.canRedo && um.canRedo,
+              "direct store.undo() stays synchronized with attached UndoManager")
+
+        // New mutation after undo clears redoStack
+        um.beginUndoGrouping()
+        umStore.toggle(umEntry.id)
+        um.endUndoGrouping()
+        check(!umStore.canRedo && umStore.redoLabel == nil,
+              "new planner mutation after undo clears redoStack")
+
+        // Attaching UndoManager after prior mutations replays existing undoStack as separate undo steps
+        let preloadedUndoStore = temporaryStore()
+        let pEntry = Entry(title: "Preloaded task", kind: .task, subject: "Physics")
+        _ = preloadedUndoStore.save(pEntry, replacing: nil)
+        preloadedUndoStore.togglePin(pEntry.id)
+        let lateUM = UndoManager()
+        preloadedUndoStore.attachUndoManager(lateUM)
+        check(lateUM.canUndo && lateUM.undoActionName == "Pin “Preloaded task”",
+              "late-attached UndoManager replays top undoStack step")
+        lateUM.undo()
+        check(preloadedUndoStore.pinnedEntries.isEmpty
+              && preloadedUndoStore.entries.count == 1
+              && lateUM.canUndo
+              && lateUM.undoActionName == "New “Preloaded task”",
+              "late-attached UndoManager separates replayed undoStack steps")
+        lateUM.undo()
+        check(preloadedUndoStore.entries.isEmpty,
+              "late-attached UndoManager undoes earlier replayed step")
+
+        // MainMenuStabilizer locates localized Edit menu by standard selectors
+        let mockMainMenu = NSMenu(title: "Main")
+        let appRoot = NSMenuItem(title: "Memo", action: nil, keyEquivalent: "")
+        appRoot.submenu = NSMenu(title: "Memo")
+        let localizedEditRoot = NSMenuItem(title: "编辑", action: nil, keyEquivalent: "")
+        let localizedEditMenu = NSMenu(title: "编辑")
+        localizedEditMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        localizedEditMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        localizedEditRoot.submenu = localizedEditMenu
+        mockMainMenu.addItem(appRoot)
+        mockMainMenu.addItem(localizedEditRoot)
+        check(MainMenuStabilizer.findEditMenu(in: mockMainMenu) === localizedEditMenu,
+              "MainMenuStabilizer.findEditMenu locates localized Edit menu via standard selectors")
+
+        // MainMenuStabilizer.stabilize populates empty menu once, detaches delegate, and preserves items on repeat calls
+        let emptyEditMenu = NSMenu(title: "Edit")
+        emptyEditMenu.autoenablesItems = false
+        let fakeDelegate = DummyEditMenuDelegate()
+        emptyEditMenu.delegate = fakeDelegate
+        MainMenuStabilizer.stabilize(editMenu: emptyEditMenu)
+        check(fakeDelegate.populateCalls == 1
+              && emptyEditMenu.delegate == nil
+              && emptyEditMenu.autoenablesItems
+              && emptyEditMenu.items.count == 3,
+              "MainMenuStabilizer.stabilize populates empty Edit menu once, detaches delegate, and enables autoenablesItems")
+        MainMenuStabilizer.stabilize(editMenu: emptyEditMenu)
+        check(fakeDelegate.populateCalls == 1
+              && emptyEditMenu.delegate == nil
+              && emptyEditMenu.items.count == 3,
+              "MainMenuStabilizer.stabilize preserves existing Edit items on repeated calls")
+
         print("\n\(passed)/\(passed + failed) checks passed")
         if failed > 0 { exit(1) }
+    }
+}
+
+private final class DummyEditMenuDelegate: NSObject, NSMenuDelegate {
+    var populateCalls = 0
+
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        populateCalls += 1
+        menu.removeAllItems()
+        menu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        menu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        menu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
     }
 }

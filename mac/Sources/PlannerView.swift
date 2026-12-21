@@ -51,6 +51,7 @@ struct PlannerView: View {
     let tiltProvider: BubbleTiltProvider
     var bubbleCoordinator: BubbleAppCoordinator?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.undoManager) private var undoManager
     @State private var selection: PlannerSection?
     @State private var search = ""
     @State private var subject = ""
@@ -261,7 +262,6 @@ struct PlannerView: View {
                 }
             }
         }
-        .focusedSceneValue(\.newMemoEntry, NewEntryAction(run: addEntry))
         .sheet(item: $editor) { request in
             EntryEditor(request: request, store: store, bubbleSettings: bubbleSettings) { saved in
                 if let kind = section.kind, saved.kind != kind { selection = .all }
@@ -298,12 +298,29 @@ struct PlannerView: View {
             }
         }
         .onAppear {
+            store.attachUndoManager(undoManager)
+            if let pendingSection = bubbleCoordinator?.consumePendingSection() {
+                selection = pendingSection
+            }
             if let pendingID = bubbleCoordinator?.consumePendingFocusEntryID(),
                let entry = store.entries.first(where: { $0.id == pendingID }) {
                 editor = EditorRequest(entry: entry, editing: true)
             } else if bubbleCoordinator?.consumePendingOpenSettings() == true {
                 isShowingBubbleSettings = true
+            } else if bubbleCoordinator?.consumePendingNewEntry() == true {
+                addEntry()
             }
+        }
+        .task(id: undoManager.map(ObjectIdentifier.init)) {
+            store.attachUndoManager(undoManager)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: MemoAppNotification.newEntry)) { _ in
+            addEntry()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: MemoAppNotification.selectSection)) { notification in
+            guard let raw = notification.userInfo?["section"] as? String,
+                  let next = PlannerSection(rawValue: raw) else { return }
+            selection = next
         }
         .onReceive(NotificationCenter.default.publisher(for: BubbleAppNotification.openSettings)) { _ in
             isShowingBubbleSettings = true
@@ -756,6 +773,7 @@ struct EntryRow: View {
     let toggle: () -> Void
     let edit: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.undoManager) private var undoManager
 
     private var secondaryText: String {
         switch entry.kind {

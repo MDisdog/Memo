@@ -482,6 +482,9 @@ final class PlannerStore: ObservableObject {
     var shouldMarkCompletedPinnedForPop: () -> Bool = { true }
     private var canWrite = true
     private var undoStack: [UndoSnapshot] = []
+    private var redoStack: [UndoSnapshot] = []
+    private weak var boundUndoManager: UndoManager?
+    private var isApplyingUndoManagerAction = false
     private var undoBannerTask: Task<Void, Never>?
 
     static let starterSubjects = ["Mathematics", "Biology", "Chemistry", "Economics", "English", "Physics", "Personal"]
@@ -556,7 +559,26 @@ final class PlannerStore: ObservableObject {
 
     var canUndo: Bool { !undoStack.isEmpty }
     var undoLabel: String? { undoStack.last?.label }
+    var canRedo: Bool { !redoStack.isEmpty }
+    var redoLabel: String? { redoStack.last?.label }
     var remindersDenied: Bool { notifications?.status == .denied }
+
+    func attachUndoManager(_ undoManager: UndoManager?) {
+        guard boundUndoManager !== undoManager else { return }
+        boundUndoManager?.removeAllActions(withTarget: self)
+        boundUndoManager = undoManager
+        guard let undoManager else { return }
+        undoManager.levelsOfUndo = Self.undoLimit
+        guard !undoStack.isEmpty else { return }
+        let wasGroupingByEvent = undoManager.groupsByEvent
+        undoManager.groupsByEvent = false
+        for snapshot in undoStack {
+            undoManager.beginUndoGrouping()
+            registerUndoAction(label: snapshot.label)
+            undoManager.endUndoGrouping()
+        }
+        undoManager.groupsByEvent = wasGroupingByEvent
+    }
 
     func reviewSummary(for exam: Entry) -> ReviewSummary {
         ReviewSummary(reviews: entries.filter { $0.kind == .study && $0.examID == exam.id })
@@ -657,6 +679,10 @@ final class PlannerStore: ObservableObject {
                 undoStack.append(UndoSnapshot(label: undoLabel, entries: previous))
                 if undoStack.count > Self.undoLimit {
                     undoStack.removeFirst(undoStack.count - Self.undoLimit)
+                }
+                redoStack.removeAll()
+                if !isApplyingUndoManagerAction {
+                    registerUndoAction(label: undoLabel)
                 }
             }
             entries = updated
@@ -808,11 +834,86 @@ final class PlannerStore: ObservableObject {
     }
 
     func undo() {
+        if let um = boundUndoManager, !isApplyingUndoManagerAction, um.canUndo {
+            um.undo()
+            return
+        }
+        applyUndoSnapshot(registerRedoInManager: false)
+    }
+
+    func redo() {
+        if let um = boundUndoManager, !isApplyingUndoManagerAction, um.canRedo {
+            um.redo()
+            return
+        }
+        applyRedoSnapshot(registerUndoInManager: false)
+    }
+
+    private func registerUndoAction(label: String) {
+        guard let um = boundUndoManager else { return }
+        um.registerUndo(withTarget: self) { store in
+            MainActor.assumeIsolated {
+                store.performUndoFromManager()
+            }
+        }
+        um.setActionName(label)
+    }
+
+    private func registerRedoAction(label: String) {
+        guard let um = boundUndoManager else { return }
+        um.registerUndo(withTarget: self) { store in
+            MainActor.assumeIsolated {
+                store.performRedoFromManager()
+            }
+        }
+        um.setActionName(label)
+    }
+
+    private func performUndoFromManager() {
+        isApplyingUndoManagerAction = true
+        defer { isApplyingUndoManagerAction = false }
+        applyUndoSnapshot(registerRedoInManager: true)
+    }
+
+    private func performRedoFromManager() {
+        isApplyingUndoManagerAction = true
+        defer { isApplyingUndoManagerAction = false }
+        applyRedoSnapshot(registerUndoInManager: true)
+    }
+
+    private func applyUndoSnapshot(registerRedoInManager: Bool) {
         guard let snapshot = undoStack.popLast() else { return }
+        let current = entries
         undoBannerTask?.cancel()
         pendingUndo = nil
-        if !commit(snapshot.entries, makeBackup: true) {
+        if commit(snapshot.entries, makeBackup: true) {
+            redoStack.append(UndoSnapshot(label: snapshot.label, entries: current))
+            if redoStack.count > Self.undoLimit {
+                redoStack.removeFirst(redoStack.count - Self.undoLimit)
+            }
+            if registerRedoInManager {
+                registerRedoAction(label: snapshot.label)
+            }
+        } else {
             undoStack.append(snapshot)
+        }
+    }
+
+    private func applyRedoSnapshot(registerUndoInManager: Bool) {
+        guard let snapshot = redoStack.popLast() else { return }
+        let current = entries
+        undoBannerTask?.cancel()
+        pendingUndo = nil
+        if commit(snapshot.entries, makeBackup: true) {
+            undoStack.append(UndoSnapshot(label: snapshot.label, entries: current))
+            if undoStack.count > Self.undoLimit {
+                undoStack.removeFirst(undoStack.count - Self.undoLimit)
+            }
+            if registerUndoInManager {
+                registerUndoAction(label: snapshot.label)
+            }
+        } else {
+            redoStack.append(snapshot)
         }
     }
 
